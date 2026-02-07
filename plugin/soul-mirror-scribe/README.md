@@ -12,6 +12,7 @@
 默认输入与状态：
 - Sessions：`~/.openclaw/agents/main/sessions/*.jsonl`
 - State：`~/.openclaw/memory/soul-mirror-scribe.state.json`
+- Tag Rules：`~/clawd/memory/state/session_tag_rules.json`
 
 ## 启用
 ```bash
@@ -75,10 +76,21 @@ qmd status
 - `--summary-root <path>`：摘要馆根目录
 - `--archive-root <path>`：档案库根目录
 - `--state-path <path>`：增量状态文件
+- `--rules-path <path>`：标签规则 JSON 文件
 - `--max-files <n>`：每次最多处理 n 个文件
 - `--max-text-len <n>`：单条摘要最大长度
 - `--max-lines-per-chunk <n>`：单个输出 md 最多记录数（默认 80，建议 60~120）
 - `--quiet`：扫描时减少输出
+
+## 标签与重要度
+- 每条摘要行会输出：`[TAGS:tag1,tag2] [IMP:high|medium|low]`
+- 规则来自：`memory/state/session_tag_rules.json`
+- 你可以直接修改关键词与标签，下一次 `scan` 会自动生效
+- 示例规则模板：`plugin/soul-mirror-scribe/session_tag_rules.example.json`
+- 初始化规则文件：
+```bash
+cp ~/clawd/plugin/soul-mirror-scribe/session_tag_rules.example.json ~/clawd/memory/state/session_tag_rules.json
+```
 
 ## 建议的 qmd 接入
 1. qmd 默认只索引 `~/clawd/memory/sessions`

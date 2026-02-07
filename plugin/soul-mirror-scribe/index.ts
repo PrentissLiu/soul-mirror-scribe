@@ -8,9 +8,23 @@ const DEFAULT_SESSIONS_DIR = "~/.openclaw/agents/main/sessions";
 const DEFAULT_SUMMARY_ROOT = "~/clawd/memory/sessions";
 const DEFAULT_ARCHIVE_ROOT = "~/clawd/memory/sessions-archive";
 const DEFAULT_STATE_PATH = "~/.openclaw/memory/soul-mirror-scribe.state.json";
+const DEFAULT_RULES_PATH = "~/clawd/memory/state/session_tag_rules.json";
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_MAX_TEXT_LEN = 420;
 const DEFAULT_MAX_LINES_PER_CHUNK = 80;
+const IMPORTANCE_LEVELS = ["low", "medium", "high"];
+
+const BUILTIN_TAG_RULES = {
+  version: 1,
+  updatedAt: null,
+  rules: [
+    { id: "decision", enabled: true, priority: 90, match: { keywords: ["决定", "方案", "拍板", "采用", "改成", "我们就"] }, tags: ["decision", "important_fact"], importanceDelta: 2 },
+    { id: "correction", enabled: true, priority: 100, match: { keywords: ["更正", "不对", "修正", "改一下", "应该是", "实际上"] }, tags: ["correction", "important_fact"], importanceDelta: 3 },
+    { id: "todo", enabled: true, priority: 85, match: { keywords: ["TODO", "待办", "下一步", "要做", "需要做", "稍后做"] }, tags: ["todo"], importanceDelta: 2 },
+    { id: "risk", enabled: true, priority: 95, match: { keywords: ["报错", "错误", "失败", "风险", "崩溃", "卡住", "无法"] }, tags: ["risk"], importanceDelta: 2 },
+    { id: "preference", enabled: true, priority: 75, match: { keywords: ["我喜欢", "偏好", "默认", "习惯", "不要", "只要"] }, tags: ["preference", "important_fact"], importanceDelta: 1 },
+  ],
+};
 
 function resolveUserPath(input) {
   if (!input) return input;
@@ -45,6 +59,124 @@ function asIsoTime(value) {
 function normalizeText(value) {
   if (typeof value !== "string") return "";
   return value.replace(/\r/g, "").replace(/\s*\n+\s*/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function normalizeKeywordList(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((x) => (typeof x === "string" ? x.trim().toLowerCase() : ""))
+    .filter(Boolean);
+}
+
+function normalizeRegexList(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== "string" || !item.trim()) continue;
+    try {
+      out.push(new RegExp(item, "i"));
+    } catch {}
+  }
+  return out;
+}
+
+function normalizeRule(rule) {
+  if (!rule || typeof rule !== "object") return null;
+  const id = typeof rule.id === "string" && rule.id.trim() ? rule.id.trim() : null;
+  if (!id) return null;
+  const enabled = rule.enabled !== false;
+  const priority = Number.isFinite(Number(rule.priority)) ? Number(rule.priority) : 0;
+  const match = rule.match && typeof rule.match === "object" ? rule.match : {};
+  const scope = rule.scope && typeof rule.scope === "object" ? rule.scope : {};
+  return {
+    id,
+    enabled,
+    priority,
+    keywords: normalizeKeywordList(match.keywords),
+    regexes: normalizeRegexList(match.regex),
+    scopeRoles: normalizeKeywordList(scope.roles),
+    scopeTools: normalizeKeywordList(scope.tools),
+    tags: normalizeKeywordList(rule.tags),
+    importanceDelta: Number.isFinite(Number(rule.importanceDelta)) ? Number(rule.importanceDelta) : 0,
+  };
+}
+
+async function loadTagRules(rulesPath, logger) {
+  let data = BUILTIN_TAG_RULES;
+  try {
+    const raw = await fsp.readFile(rulesPath, "utf-8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") data = parsed;
+  } catch {}
+  const rulesRaw = Array.isArray(data.rules) ? data.rules : [];
+  const rules = rulesRaw
+    .map(normalizeRule)
+    .filter((x) => x && x.enabled)
+    .sort((a, b) => b.priority - a.priority);
+  logger?.debug?.(`[soul-mirror] loaded tag rules: ${rules.length}`);
+  return {
+    version: data.version ?? BUILTIN_TAG_RULES.version,
+    rules,
+  };
+}
+
+function importanceByScore(score) {
+  if (score >= 3) return "high";
+  if (score >= 1) return "medium";
+  return "low";
+}
+
+function evalTagInfo(rec, tagRules) {
+  const text = normalizeText(rec.content || "").toLowerCase();
+  const role = String(rec.role || "").toLowerCase();
+  const toolName = String(rec.toolName || "").toLowerCase();
+  const matchedRuleIds = [];
+  const tagsSet = new Set();
+  let score = rec.isError ? 1 : 0;
+
+  for (const rule of tagRules.rules || []) {
+    if (rule.scopeRoles.length && !rule.scopeRoles.includes(role)) continue;
+    if (rule.scopeTools.length && !rule.scopeTools.includes(toolName)) continue;
+
+    let matched = false;
+    if (rule.keywords.length) {
+      matched = rule.keywords.some((kw) => text.includes(kw));
+    }
+    if (!matched && rule.regexes.length) {
+      matched = rule.regexes.some((re) => re.test(text));
+    }
+    if (!matched) continue;
+    matchedRuleIds.push(rule.id);
+    for (const tag of rule.tags) tagsSet.add(tag);
+    score += rule.importanceDelta;
+  }
+
+  if (rec.isError) tagsSet.add("risk");
+  const tags = [...tagsSet];
+  const importanceRaw = importanceByScore(score);
+  return { tags, importanceRaw, matchedRuleIds, score };
+}
+
+function topTags(records, maxCount = 6) {
+  const counter = new Map();
+  for (const rec of records) {
+    for (const tag of rec._tagInfo?.tags || []) {
+      counter.set(tag, (counter.get(tag) || 0) + 1);
+    }
+  }
+  return [...counter.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, maxCount)
+    .map(([tag]) => tag);
+}
+
+function highestImportance(records) {
+  let maxLevel = 0;
+  for (const rec of records) {
+    const idx = IMPORTANCE_LEVELS.indexOf(rec._tagInfo?.importanceRaw || "low");
+    if (idx > maxLevel) maxLevel = idx;
+  }
+  return IMPORTANCE_LEVELS[maxLevel] || "low";
 }
 
 function collectTextFromContent(content, maxTextLen) {
@@ -151,13 +283,17 @@ function summaryLine(rec) {
   const ts = new Date(rec.ts).toISOString().slice(11, 19);
   const role = rec.role || "unknown";
   const body = rec.content || "(empty)";
-  if (rec.toolName) return `- [${ts}] ${role}/${rec.toolName}: ${body}`;
-  return `- [${ts}] ${role}: ${body}`;
+  const tags = rec._tagInfo?.tags?.length ? rec._tagInfo.tags.join(",") : "none";
+  const imp = rec._tagInfo?.importanceRaw || "low";
+  if (rec.toolName) return `- [TAGS:${tags}] [IMP:${imp}] [${ts}] ${role}/${rec.toolName}: ${body}`;
+  return `- [TAGS:${tags}] [IMP:${imp}] [${ts}] ${role}: ${body}`;
 }
 
 function archiveBlock(rec) {
   const ts = new Date(rec.ts).toISOString();
-  const hdr = `### ${ts} | ${rec.role}${rec.toolName ? `/${rec.toolName}` : ""}${rec.isError ? " | ERROR" : ""}`;
+  const tags = rec._tagInfo?.tags?.length ? rec._tagInfo.tags.join(",") : "none";
+  const imp = rec._tagInfo?.importanceRaw || "low";
+  const hdr = `### ${ts} | ${rec.role}${rec.toolName ? `/${rec.toolName}` : ""}${rec.isError ? " | ERROR" : ""} | TAGS=${tags} | IMP=${imp}`;
   const body = rec.content ? `${rec.content}\n` : "(empty)\n";
   const raw = JSON.stringify(rec.raw, null, 2);
   return `${hdr}\n\n${body}\n<details>\n<summary>raw json</summary>\n\n\`\`\`json\n${raw}\n\`\`\`\n\n</details>\n`;
@@ -170,6 +306,9 @@ function buildFrontMatter(opts) {
     `source_file: ${opts.relPath}`,
     `mode: ${opts.mode}`,
     `importance: ${opts.importance || "normal"}`,
+    `importance_raw: ${opts.importanceRaw || "low"}`,
+    `tags_top: ${(opts.tagsTop || []).join(",")}`,
+    `rules_version: ${opts.rulesVersion ?? 1}`,
     `updated_at: ${opts.updatedAt}`,
     `line_count: ${opts.lineCount}`,
     `first_timestamp: ${opts.firstTs || ""}`,
@@ -258,6 +397,7 @@ async function rebuildOneFile(opts) {
     state,
     maxTextLen,
     maxLinesPerChunk,
+    tagRules,
     full,
     logger,
   } = opts;
@@ -286,6 +426,7 @@ async function rebuildOneFile(opts) {
     if (rec.content && rec.content.length > maxTextLen) {
       rec.content = `${rec.content.slice(0, maxTextLen)} ...`;
     }
+    rec._tagInfo = evalTagInfo(rec, tagRules);
     normalized.push(rec);
   }
 
@@ -316,6 +457,8 @@ async function rebuildOneFile(opts) {
     if (partRecords.length === 0) continue;
     const partFirstTs = partRecords[0]?.ts || nowIso();
     const partLastTs = partRecords[partRecords.length - 1]?.ts || partFirstTs;
+    const partTagsTop = topTags(partRecords);
+    const partImportance = highestImportance(partRecords);
     const out = toOutputPaths(summaryRoot, archiveRoot, relPath, partFirstTs, partIndex);
 
     await ensureDirForFile(out.summaryPath);
@@ -328,6 +471,9 @@ async function rebuildOneFile(opts) {
         mode: "summary",
         updatedAt: nowIso(),
         lineCount: totalLines,
+        importanceRaw: partImportance,
+        tagsTop: partTagsTop,
+        rulesVersion: tagRules.version,
         firstTs: partFirstTs,
         lastTs: partLastTs,
       });
@@ -340,6 +486,9 @@ async function rebuildOneFile(opts) {
         mode: "archive",
         updatedAt: nowIso(),
         lineCount: totalLines,
+        importanceRaw: partImportance,
+        tagsTop: partTagsTop,
+        rulesVersion: tagRules.version,
         firstTs: partFirstTs,
         lastTs: partLastTs,
       });
@@ -386,11 +535,13 @@ async function runScan(opts) {
     maxFiles,
     maxTextLen,
     maxLinesPerChunk,
+    rulesPath,
     logger,
   } = opts;
 
   const state = await readState(statePath);
   if (full) state.files = {};
+  const tagRules = await loadTagRules(rulesPath, logger);
 
   const allFiles = await listSessionJsonl(sessionsDir);
   const target = Number.isFinite(maxFiles) && maxFiles > 0 ? allFiles.slice(0, maxFiles) : allFiles;
@@ -410,6 +561,7 @@ async function runScan(opts) {
         state,
         maxTextLen,
         maxLinesPerChunk,
+        tagRules,
         full,
         logger,
       });
@@ -434,8 +586,10 @@ async function runScan(opts) {
     summaryRoot,
     archiveRoot,
     statePath,
+    rulesPath,
     totalFiles: target.length,
     totalNewLines,
+    rulesVersion: tagRules.version,
     errors,
   };
 }
@@ -452,6 +606,7 @@ function createResolvedConfig(pluginConfig) {
     summaryRoot: resolveUserPath(cfg.summaryRoot || DEFAULT_SUMMARY_ROOT),
     archiveRoot: resolveUserPath(cfg.archiveRoot || DEFAULT_ARCHIVE_ROOT),
     statePath: resolveUserPath(cfg.statePath || DEFAULT_STATE_PATH),
+    rulesPath: resolveUserPath(cfg.rulesPath || DEFAULT_RULES_PATH),
     pollMs: parseNumber(cfg.pollMs, DEFAULT_POLL_MS),
     maxTextLen: parseNumber(cfg.maxTextLen, DEFAULT_MAX_TEXT_LEN),
     maxLinesPerChunk: parseNumber(cfg.maxLinesPerChunk, DEFAULT_MAX_LINES_PER_CHUNK),
@@ -473,16 +628,22 @@ export default {
         .command("status")
         .description("Show scribe state and output roots")
         .option("--state-path <path>", "State file path")
+        .option("--rules-path <path>", "Tag rules path")
         .action(async (opts) => {
           const cfg = createResolvedConfig(api.pluginConfig);
           if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
+          if (opts.rulesPath) cfg.rulesPath = resolveUserPath(opts.rulesPath);
           const state = await readState(cfg.statePath);
+          const rules = await loadTagRules(cfg.rulesPath, api.logger);
           const files = Object.keys(state.files || {});
           console.log(JSON.stringify({
             sessionsDir: cfg.sessionsDir,
             summaryRoot: cfg.summaryRoot,
             archiveRoot: cfg.archiveRoot,
             statePath: cfg.statePath,
+            rulesPath: cfg.rulesPath,
+            rulesVersion: rules.version,
+            rulesCount: rules.rules.length,
             trackedFiles: files.length,
             updatedAt: state.updatedAt || null,
           }, null, 2));
@@ -497,6 +658,7 @@ export default {
         .option("--summary-root <path>", "Summary output root")
         .option("--archive-root <path>", "Archive output root")
         .option("--state-path <path>", "State file path")
+        .option("--rules-path <path>", "Tag rules path")
         .option("--max-text-len <n>", "Maximum summary text length per line")
         .option("--max-lines-per-chunk <n>", "Maximum records per output markdown file")
         .option("--quiet", "Reduce progress output")
@@ -506,6 +668,7 @@ export default {
           if (opts.summaryRoot) cfg.summaryRoot = resolveUserPath(opts.summaryRoot);
           if (opts.archiveRoot) cfg.archiveRoot = resolveUserPath(opts.archiveRoot);
           if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
+          if (opts.rulesPath) cfg.rulesPath = resolveUserPath(opts.rulesPath);
           if (opts.maxTextLen) cfg.maxTextLen = parseNumber(opts.maxTextLen, cfg.maxTextLen);
           if (opts.maxLinesPerChunk) cfg.maxLinesPerChunk = parseNumber(opts.maxLinesPerChunk, cfg.maxLinesPerChunk);
 
@@ -514,6 +677,7 @@ export default {
             summaryRoot: cfg.summaryRoot,
             archiveRoot: cfg.archiveRoot,
             statePath: cfg.statePath,
+            rulesPath: cfg.rulesPath,
             full: Boolean(opts.full),
             maxFiles: opts.maxFiles ? Number(opts.maxFiles) : null,
             maxTextLen: cfg.maxTextLen,
@@ -532,6 +696,7 @@ export default {
         .option("--summary-root <path>", "Summary output root")
         .option("--archive-root <path>", "Archive output root")
         .option("--state-path <path>", "State file path")
+        .option("--rules-path <path>", "Tag rules path")
         .option("--max-text-len <n>", "Maximum summary text length per line")
         .option("--max-lines-per-chunk <n>", "Maximum records per output markdown file")
         .action(async (opts) => {
@@ -540,6 +705,7 @@ export default {
           if (opts.summaryRoot) cfg.summaryRoot = resolveUserPath(opts.summaryRoot);
           if (opts.archiveRoot) cfg.archiveRoot = resolveUserPath(opts.archiveRoot);
           if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
+          if (opts.rulesPath) cfg.rulesPath = resolveUserPath(opts.rulesPath);
           if (opts.maxTextLen) cfg.maxTextLen = parseNumber(opts.maxTextLen, cfg.maxTextLen);
           if (opts.maxLinesPerChunk) cfg.maxLinesPerChunk = parseNumber(opts.maxLinesPerChunk, cfg.maxLinesPerChunk);
           if (opts.pollMs) cfg.pollMs = parseNumber(opts.pollMs, cfg.pollMs);
@@ -559,6 +725,7 @@ export default {
                 summaryRoot: cfg.summaryRoot,
                 archiveRoot: cfg.archiveRoot,
                 statePath: cfg.statePath,
+                rulesPath: cfg.rulesPath,
                 full: false,
                 maxFiles: null,
                 maxTextLen: cfg.maxTextLen,

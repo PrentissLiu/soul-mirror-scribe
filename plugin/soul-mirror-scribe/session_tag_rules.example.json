@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "updatedAt": "2026-02-08T00:00:00.000Z",
+  "rules": [
+    {
+      "id": "decision",
+      "enabled": true,
+      "priority": 90,
+      "match": {
+        "keywords": ["决定", "方案", "拍板", "采用", "改成", "我们就"]
+      },
+      "tags": ["decision", "important_fact"],
+      "importanceDelta": 2
+    },
+    {
+      "id": "correction",
+      "enabled": true,
+      "priority": 100,
+      "match": {
+        "keywords": ["更正", "不对", "修正", "改一下", "应该是", "实际上"]
+      },
+      "tags": ["correction", "important_fact"],
+      "importanceDelta": 3
+    },
+    {
+      "id": "todo",
+      "enabled": true,
+      "priority": 85,
+      "match": {
+        "keywords": ["TODO", "待办", "下一步", "要做", "需要做", "稍后做"]
+      },
+      "tags": ["todo"],
+      "importanceDelta": 2
+    },
+    {
+      "id": "risk",
+      "enabled": true,
+      "priority": 95,
+      "match": {
+        "keywords": ["报错", "错误", "失败", "风险", "崩溃", "卡住", "无法"]
+      },
+      "tags": ["risk"],
+      "importanceDelta": 2
+    },
+    {
+      "id": "preference",
+      "enabled": true,
+      "priority": 75,
+      "match": {
+        "keywords": ["我喜欢", "偏好", "默认", "习惯", "不要", "只要"]
+      },
+      "tags": ["preference", "important_fact"],
+      "importanceDelta": 1
+    }
+  ]
+}
