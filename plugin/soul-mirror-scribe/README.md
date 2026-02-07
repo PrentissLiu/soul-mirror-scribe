@@ -63,6 +63,8 @@ openclaw soul-mirror tag <session-id> --lines 2,8,19-23 --tags "favorite,importa
 ```bash
 openclaw soul-mirror summarize <session-id>
 openclaw soul-mirror summarize <session-id> --tone warm
+openclaw soul-mirror summarize <session-id> --agent shadow
+openclaw soul-mirror summarize <session-id> --fallback-local
 ```
 
 ## 插件自带编排脚本
@@ -158,6 +160,7 @@ cp ~/clawd/plugin/soul-mirror-scribe/session_tag_rules.example.json ~/clawd/memo
 - 然后再输出完整逐行记录（仍保留 `[TAGS] [IMP]`）
 - 档案库继续保留完整记录 + `<details>` raw json，作为排障层
 - 档案库支持 `SUMMARY_START/END` 可替换块，`summarize` 命令会只替换这个块
+- `summarize` 默认调用 OpenClaw 内部 `agent --local --json` 生成摘要，失败时自动回退本地摘要器
 
 ## 建议的 qmd 接入
 1. qmd 默认只索引 `~/clawd/memory/sessions`

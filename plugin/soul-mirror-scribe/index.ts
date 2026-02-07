@@ -4,6 +4,8 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 const DEFAULT_SESSIONS_DIR = "~/.openclaw/agents/main/sessions";
 const DEFAULT_SUMMARY_ROOT = "~/clawd/memory/sessions";
@@ -12,6 +14,7 @@ const DEFAULT_STATE_PATH = "~/.openclaw/memory/soul-mirror-scribe.state.json";
 const DEFAULT_RULES_PATH = "~/clawd/memory/state/session_tag_rules.json";
 const DEFAULT_OVERRIDES_PATH = "~/clawd/memory/state/session_tag_overrides.json";
 const DEFAULT_TIMEZONE = "Asia/Shanghai";
+const DEFAULT_SUMMARY_AGENT = "shadow";
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_MAX_TEXT_LEN = 420;
 const DEFAULT_MAX_LINES_PER_CHUNK = 80;
@@ -605,6 +608,110 @@ function replaceSummaryBlock(markdown, summaryBlock) {
     }
   }
   return `${summaryBlock}\n\n${markdown}`;
+}
+
+function toneHint(tone) {
+  if (tone === "warm") return "语气要温暖、有陪伴感，但保持事实准确和克制。";
+  if (tone === "strict") return "语气要专业、简洁、工程化，避免抒情。";
+  return "语气保持知性与温情平衡，优先事实、洞察与可执行项。";
+}
+
+function buildLlmSource(partRecords, timezone) {
+  const lines = partRecords.slice(0, 60).map((rec) => {
+    const ts = formatLocalHms(rec.ts, timezone);
+    const role = rec.role || "unknown";
+    const tags = rec._tagInfo?.tags?.join(",") || "none";
+    const imp = rec._tagInfo?.importanceRaw || "low";
+    const body = (rec.content || "(empty)").slice(0, 180);
+    return `- [${ts}] (${role}) [${tags}] [${imp}] ${body}`;
+  });
+  return lines.join("\n");
+}
+
+function extractJsonFromStdout(stdout) {
+  const text = String(stdout || "").trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {}
+  for (let i = text.lastIndexOf("{"); i >= 0; i = text.lastIndexOf("{", i - 1)) {
+    const maybe = text.slice(i);
+    try {
+      return JSON.parse(maybe);
+    } catch {}
+  }
+  return null;
+}
+
+async function generateSummaryViaOpenClawAgent(params) {
+  const {
+    sessionId,
+    partIndex,
+    tone,
+    timezone,
+    partRecords,
+    agentId,
+  } = params;
+  const run = promisify(execFile);
+  const openclawBin = process.env.OPENCLAW_BIN || "openclaw";
+  const prompt = [
+    "你是一位知性、温情且专业的 AI 姐姐。",
+    "请根据下面聊天片段，生成 3-5 句话的中文总结。",
+    "要求：",
+    "- 必须包含：关键决策、风险/阻塞、下一步建议",
+    "- 不要虚构事实，不要输出工具细节噪声",
+    `- ${toneHint(tone)}`,
+    "",
+    `会话ID: ${sessionId}`,
+    `分片: ${String(partIndex).padStart(4, "0")}`,
+    `时区: ${timezone}`,
+    "",
+    "语料：",
+    buildLlmSource(partRecords, timezone),
+  ].join("\n");
+
+  const summarizeSession = `soul-mirror:summarize:${sessionId}:p${String(partIndex).padStart(4, "0")}`;
+  const args = [
+    "agent",
+    "--local",
+    "--json",
+    "--agent",
+    agentId || DEFAULT_SUMMARY_AGENT,
+    "--session-id",
+    summarizeSession,
+    "--message",
+    prompt,
+  ];
+  const { stdout } = await run(openclawBin, args, {
+    timeout: 180_000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  const parsed = extractJsonFromStdout(stdout);
+  const text = parsed?.payloads?.[0]?.text;
+  if (!text || typeof text !== "string") {
+    throw new Error("model summary output empty");
+  }
+  return text.trim();
+}
+
+function buildSummaryBlockFromLlm(partRecords, timezone, sessionId, partIndex, tone, llmSummary, agentId) {
+  const firstTs = partRecords[0]?.ts || nowIso();
+  const lastTs = partRecords[partRecords.length - 1]?.ts || firstTs;
+  return [
+    "<!-- SUMMARY_START -->",
+    "## 归档摘要（可重写）",
+    "",
+    `- Session: \`${sessionId}\` / Part: \`${String(partIndex).padStart(4, "0")}\``,
+    `- 时间范围: ${formatLocalDateTime(firstTs, timezone)} ~ ${formatLocalDateTime(lastTs, timezone)} (${timezone})`,
+    `- 语气: ${tone}`,
+    `- 生成器: openclaw agent --local (${agentId || DEFAULT_SUMMARY_AGENT})`,
+    "",
+    "### LLM 总结",
+    "",
+    llmSummary,
+    "",
+    "<!-- SUMMARY_END -->",
+  ].join("\n");
 }
 
 async function readState(statePath) {
@@ -1259,6 +1366,8 @@ export default {
         .command("summarize <sessionId>")
         .description("Regenerate archive summary block for a session (all parts)")
         .option("--tone <style>", "Summary tone: balanced|warm|strict", "balanced")
+        .option("--agent <id>", "Agent id used for model summary (default: shadow)")
+        .option("--fallback-local", "Use local summarizer only (skip model generation)")
         .option("--sessions-dir <path>", "Sessions directory")
         .option("--archive-root <path>", "Archive output root")
         .option("--state-path <path>", "State file path")
@@ -1270,6 +1379,8 @@ export default {
           if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
           if (opts.maxLinesPerChunk) cfg.maxLinesPerChunk = parseNumber(opts.maxLinesPerChunk, cfg.maxLinesPerChunk);
           const tone = ["balanced", "warm", "strict"].includes(String(opts.tone || "")) ? String(opts.tone) : "balanced";
+          const agentId = typeof opts.agent === "string" && opts.agent.trim() ? opts.agent.trim() : DEFAULT_SUMMARY_AGENT;
+          const fallbackLocal = Boolean(opts.fallbackLocal);
 
           const relPath = `${sessionId}.jsonl`;
           const absPath = path.join(cfg.sessionsDir, relPath);
@@ -1283,6 +1394,7 @@ export default {
           const linesPerChunk = Number(fileState.maxLinesPerChunk || cfg.maxLinesPerChunk || DEFAULT_MAX_LINES_PER_CHUNK);
 
           let updated = 0;
+          const errors = [];
           await withRunLock(cfg.statePath, api.logger, async () => {
             for (const archivePath of archiveFiles) {
               const partIndex = parsePartIndexFromPath(archivePath);
@@ -1290,7 +1402,26 @@ export default {
               const end = start + linesPerChunk;
               const partRecords = records.slice(start, end);
               if (partRecords.length === 0) continue;
-              const summaryBlock = buildNarrativeSummary(partRecords, cfg.timezone, sessionId, partIndex, tone);
+              let summaryBlock = "";
+              if (!fallbackLocal) {
+                try {
+                  const llmSummary = await generateSummaryViaOpenClawAgent({
+                    sessionId,
+                    partIndex,
+                    tone,
+                    timezone: cfg.timezone,
+                    partRecords,
+                    agentId,
+                  });
+                  summaryBlock = buildSummaryBlockFromLlm(partRecords, cfg.timezone, sessionId, partIndex, tone, llmSummary, agentId);
+                } catch (err) {
+                  const message = err instanceof Error ? err.message : String(err);
+                  errors.push(`part ${partIndex}: ${message}`);
+                }
+              }
+              if (!summaryBlock) {
+                summaryBlock = buildNarrativeSummary(partRecords, cfg.timezone, sessionId, partIndex, tone);
+              }
               const oldMd = await fsp.readFile(archivePath, "utf-8");
               const newMd = replaceSummaryBlock(oldMd, summaryBlock);
               if (newMd !== oldMd) {
@@ -1307,6 +1438,9 @@ export default {
             filesTotal: archiveFiles.length,
             filesUpdated: updated,
             archiveRoot: cfg.archiveRoot,
+            agentId,
+            usedLlm: !fallbackLocal,
+            errors,
           }, null, 2));
         });
     });
