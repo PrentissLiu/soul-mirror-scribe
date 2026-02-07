@@ -10,6 +10,7 @@ const DEFAULT_SUMMARY_ROOT = "~/clawd/memory/sessions";
 const DEFAULT_ARCHIVE_ROOT = "~/clawd/memory/sessions-archive";
 const DEFAULT_STATE_PATH = "~/.openclaw/memory/soul-mirror-scribe.state.json";
 const DEFAULT_RULES_PATH = "~/clawd/memory/state/session_tag_rules.json";
+const DEFAULT_OVERRIDES_PATH = "~/clawd/memory/state/session_tag_overrides.json";
 const DEFAULT_TIMEZONE = "Asia/Shanghai";
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_MAX_TEXT_LEN = 420;
@@ -337,6 +338,43 @@ function hashParts(parts) {
   return h.digest("hex");
 }
 
+function hashLine(line) {
+  return hashParts([line.trim()]);
+}
+
+function parseLineSpec(spec) {
+  const out = new Set();
+  const text = String(spec || "").trim();
+  if (!text) return out;
+  const parts = text.split(",");
+  for (const p of parts) {
+    const token = p.trim();
+    if (!token) continue;
+    if (token.includes("-")) {
+      const [aRaw, bRaw] = token.split("-", 2);
+      const a = Number(aRaw);
+      const b = Number(bRaw);
+      if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+      const lo = Math.max(1, Math.min(a, b));
+      const hi = Math.max(a, b);
+      for (let i = lo; i <= hi; i += 1) out.add(i);
+    } else {
+      const n = Number(token);
+      if (Number.isFinite(n) && n >= 1) out.add(n);
+    }
+  }
+  return out;
+}
+
+function parseTags(input, fallback = ["manual_pick", "important_fact"]) {
+  if (!input || typeof input !== "string") return fallback;
+  const tags = input
+    .split(",")
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+  return tags.length ? [...new Set(tags)] : fallback;
+}
+
 async function readTail(filePath, maxBytes = 65536) {
   try {
     const stat = await fsp.stat(filePath);
@@ -492,6 +530,18 @@ async function readState(statePath) {
   }
 }
 
+async function readOverrides(overridesPath) {
+  try {
+    const raw = await fsp.readFile(overridesPath, "utf-8");
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== "object") return { version: 1, sessions: {} };
+    if (!data.sessions || typeof data.sessions !== "object") data.sessions = {};
+    return data;
+  } catch {
+    return { version: 1, sessions: {} };
+  }
+}
+
 async function writeState(statePath, state) {
   await ensureDirForFile(statePath);
   const payload = {
@@ -502,6 +552,13 @@ async function writeState(statePath, state) {
   const tmpPath = `${statePath}.tmp-${process.pid}-${Date.now()}`;
   await fsp.writeFile(tmpPath, JSON.stringify(payload, null, 2), "utf-8");
   await fsp.rename(tmpPath, statePath);
+}
+
+async function writeOverrides(overridesPath, payload) {
+  await ensureDirForFile(overridesPath);
+  const tmpPath = `${overridesPath}.tmp-${process.pid}-${Date.now()}`;
+  await fsp.writeFile(tmpPath, JSON.stringify(payload, null, 2), "utf-8");
+  await fsp.rename(tmpPath, overridesPath);
 }
 
 async function withRunLock(statePath, logger, fn) {
@@ -574,6 +631,23 @@ async function readDeltaLines(filePath, startOffset) {
   }
 }
 
+async function readAllSessionRecords(absJsonlPath) {
+  const text = await fsp.readFile(absJsonlPath, "utf-8");
+  const lines = text.split(/\r?\n/).filter((x) => x.trim().length > 0);
+  const records = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    const obj = safeJsonParse(rawLine);
+    if (!obj) continue;
+    const rec = normalizeRecord(obj);
+    if (!rec) continue;
+    rec._fingerprint = hashLine(rawLine);
+    rec._lineNo = records.length + 1;
+    records.push(rec);
+  }
+  return records;
+}
+
 async function rebuildOneFile(opts) {
   const {
     sessionsDir,
@@ -585,6 +659,7 @@ async function rebuildOneFile(opts) {
     maxLinesPerChunk,
     timezone,
     tagRules,
+    overrides,
     full,
     logger,
   } = opts;
@@ -618,6 +693,7 @@ async function rebuildOneFile(opts) {
   }
 
   const normalized = [];
+  const sid = sessionIdFromRel(relPath);
   for (const line of delta.lines) {
     const obj = safeJsonParse(line);
     if (!obj) continue;
@@ -627,7 +703,15 @@ async function rebuildOneFile(opts) {
     if (rec.content && rec.content.length > maxTextLen) {
       rec.content = `${rec.content.slice(0, maxTextLen)} ...`;
     }
+    rec._fingerprint = hashLine(line);
     rec._tagInfo = evalTagInfo(rec, tagRules);
+    const manual = overrides?.sessions?.[sid]?.entries?.[rec._fingerprint];
+    if (manual && Array.isArray(manual.tags) && manual.tags.length) {
+      const tags = new Set([...(rec._tagInfo?.tags || []), ...manual.tags]);
+      rec._tagInfo.tags = [...tags];
+      rec._tagInfo.score = Math.max(3, Number(rec._tagInfo.score || 0) + 2);
+      rec._tagInfo.importanceRaw = importanceByScore(rec._tagInfo.score);
+    }
     normalized.push(rec);
   }
 
@@ -745,6 +829,7 @@ async function runScan(opts) {
     maxTextLen,
     maxLinesPerChunk,
     rulesPath,
+    overridesPath,
     logger,
   } = opts;
 
@@ -752,6 +837,7 @@ async function runScan(opts) {
     const state = await readState(statePath);
     if (full) state.files = {};
     const tagRules = await loadTagRules(rulesPath, logger);
+    const overrides = await readOverrides(overridesPath);
 
     const allFiles = await listSessionJsonl(sessionsDir);
     const target = Number.isFinite(maxFiles) && maxFiles > 0 ? allFiles.slice(0, maxFiles) : allFiles;
@@ -773,6 +859,7 @@ async function runScan(opts) {
           maxLinesPerChunk,
           timezone,
           tagRules,
+          overrides,
           full,
           logger,
         });
@@ -798,6 +885,7 @@ async function runScan(opts) {
       archiveRoot,
       statePath,
       rulesPath,
+      overridesPath,
       timezone,
       totalFiles: target.length,
       totalNewLines,
@@ -820,6 +908,7 @@ function createResolvedConfig(pluginConfig) {
     archiveRoot: resolveUserPath(cfg.archiveRoot || DEFAULT_ARCHIVE_ROOT),
     statePath: resolveUserPath(cfg.statePath || DEFAULT_STATE_PATH),
     rulesPath: resolveUserPath(cfg.rulesPath || DEFAULT_RULES_PATH),
+    overridesPath: resolveUserPath(cfg.overridesPath || DEFAULT_OVERRIDES_PATH),
     timezone: typeof cfg.timezone === "string" && cfg.timezone.trim() ? cfg.timezone.trim() : DEFAULT_TIMEZONE,
     pollMs: parseNumber(cfg.pollMs, DEFAULT_POLL_MS),
     maxTextLen: parseNumber(cfg.maxTextLen, DEFAULT_MAX_TEXT_LEN),
@@ -843,12 +932,15 @@ export default {
         .description("Show scribe state and output roots")
         .option("--state-path <path>", "State file path")
         .option("--rules-path <path>", "Tag rules path")
+        .option("--overrides-path <path>", "Manual tag override path")
         .action(async (opts) => {
           const cfg = createResolvedConfig(api.pluginConfig);
           if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
           if (opts.rulesPath) cfg.rulesPath = resolveUserPath(opts.rulesPath);
+          if (opts.overridesPath) cfg.overridesPath = resolveUserPath(opts.overridesPath);
           const state = await readState(cfg.statePath);
           const rules = await loadTagRules(cfg.rulesPath, api.logger);
+          const overrides = await readOverrides(cfg.overridesPath);
           const files = Object.keys(state.files || {});
           console.log(JSON.stringify({
             sessionsDir: cfg.sessionsDir,
@@ -856,9 +948,11 @@ export default {
             archiveRoot: cfg.archiveRoot,
             statePath: cfg.statePath,
             rulesPath: cfg.rulesPath,
+            overridesPath: cfg.overridesPath,
             timezone: cfg.timezone,
             rulesVersion: rules.version,
             rulesCount: rules.rules.length,
+            overrideSessions: Object.keys(overrides.sessions || {}).length,
             trackedFiles: files.length,
             updatedAt: state.updatedAt || null,
           }, null, 2));
@@ -874,6 +968,7 @@ export default {
         .option("--archive-root <path>", "Archive output root")
         .option("--state-path <path>", "State file path")
         .option("--rules-path <path>", "Tag rules path")
+        .option("--overrides-path <path>", "Manual tag override path")
         .option("--max-text-len <n>", "Maximum summary text length per line")
         .option("--max-lines-per-chunk <n>", "Maximum records per output markdown file")
         .option("--quiet", "Reduce progress output")
@@ -884,6 +979,7 @@ export default {
           if (opts.archiveRoot) cfg.archiveRoot = resolveUserPath(opts.archiveRoot);
           if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
           if (opts.rulesPath) cfg.rulesPath = resolveUserPath(opts.rulesPath);
+          if (opts.overridesPath) cfg.overridesPath = resolveUserPath(opts.overridesPath);
           if (opts.maxTextLen) cfg.maxTextLen = parseNumber(opts.maxTextLen, cfg.maxTextLen);
           if (opts.maxLinesPerChunk) cfg.maxLinesPerChunk = parseNumber(opts.maxLinesPerChunk, cfg.maxLinesPerChunk);
 
@@ -893,6 +989,7 @@ export default {
             archiveRoot: cfg.archiveRoot,
             statePath: cfg.statePath,
             rulesPath: cfg.rulesPath,
+            overridesPath: cfg.overridesPath,
             timezone: cfg.timezone,
             full: Boolean(opts.full),
             maxFiles: opts.maxFiles ? Number(opts.maxFiles) : null,
@@ -913,6 +1010,7 @@ export default {
         .option("--archive-root <path>", "Archive output root")
         .option("--state-path <path>", "State file path")
         .option("--rules-path <path>", "Tag rules path")
+        .option("--overrides-path <path>", "Manual tag override path")
         .option("--max-text-len <n>", "Maximum summary text length per line")
         .option("--max-lines-per-chunk <n>", "Maximum records per output markdown file")
         .action(async (opts) => {
@@ -922,6 +1020,7 @@ export default {
           if (opts.archiveRoot) cfg.archiveRoot = resolveUserPath(opts.archiveRoot);
           if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
           if (opts.rulesPath) cfg.rulesPath = resolveUserPath(opts.rulesPath);
+          if (opts.overridesPath) cfg.overridesPath = resolveUserPath(opts.overridesPath);
           if (opts.maxTextLen) cfg.maxTextLen = parseNumber(opts.maxTextLen, cfg.maxTextLen);
           if (opts.maxLinesPerChunk) cfg.maxLinesPerChunk = parseNumber(opts.maxLinesPerChunk, cfg.maxLinesPerChunk);
           if (opts.pollMs) cfg.pollMs = parseNumber(opts.pollMs, cfg.pollMs);
@@ -942,6 +1041,7 @@ export default {
             archiveRoot: cfg.archiveRoot,
             statePath: cfg.statePath,
             rulesPath: cfg.rulesPath,
+            overridesPath: cfg.overridesPath,
             timezone: cfg.timezone,
             full: false,
                 maxFiles: null,
@@ -960,6 +1060,98 @@ export default {
             await new Promise((resolve) => setTimeout(resolve, cfg.pollMs));
           }
           console.log("[soul-mirror] watch stopped");
+        });
+
+      cmd
+        .command("tag <sessionId>")
+        .description("Apply manual tags by record lines and rebuild that session")
+        .requiredOption("--lines <spec>", "Line spec, e.g. 12-15 or 1,3,8-10")
+        .option("--tags <csv>", "Tags to apply, comma-separated", "manual_pick,important_fact")
+        .option("--note <text>", "Optional note")
+        .option("--sessions-dir <path>", "Sessions directory")
+        .option("--summary-root <path>", "Summary output root")
+        .option("--archive-root <path>", "Archive output root")
+        .option("--state-path <path>", "State file path")
+        .option("--rules-path <path>", "Tag rules path")
+        .option("--overrides-path <path>", "Manual tag override path")
+        .option("--max-text-len <n>", "Maximum summary text length per line")
+        .option("--max-lines-per-chunk <n>", "Maximum records per output markdown file")
+        .action(async (sessionId, opts) => {
+          const cfg = createResolvedConfig(api.pluginConfig);
+          if (opts.sessionsDir) cfg.sessionsDir = resolveUserPath(opts.sessionsDir);
+          if (opts.summaryRoot) cfg.summaryRoot = resolveUserPath(opts.summaryRoot);
+          if (opts.archiveRoot) cfg.archiveRoot = resolveUserPath(opts.archiveRoot);
+          if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
+          if (opts.rulesPath) cfg.rulesPath = resolveUserPath(opts.rulesPath);
+          if (opts.overridesPath) cfg.overridesPath = resolveUserPath(opts.overridesPath);
+          if (opts.maxTextLen) cfg.maxTextLen = parseNumber(opts.maxTextLen, cfg.maxTextLen);
+          if (opts.maxLinesPerChunk) cfg.maxLinesPerChunk = parseNumber(opts.maxLinesPerChunk, cfg.maxLinesPerChunk);
+
+          const relPath = `${sessionId}.jsonl`;
+          const absPath = path.join(cfg.sessionsDir, relPath);
+          const wantedLines = parseLineSpec(opts.lines);
+          if (wantedLines.size === 0) throw new Error(`invalid --lines: ${opts.lines}`);
+          const tags = parseTags(opts.tags);
+          const note = typeof opts.note === "string" ? opts.note.trim() : "";
+
+          const records = await readAllSessionRecords(absPath);
+          if (records.length === 0) throw new Error(`no records parsed: ${relPath}`);
+
+          const overrides = await readOverrides(cfg.overridesPath);
+          overrides.version = 1;
+          overrides.updatedAt = nowIso();
+          overrides.sessions = overrides.sessions || {};
+          overrides.sessions[sessionId] = overrides.sessions[sessionId] || { entries: {} };
+          const entries = overrides.sessions[sessionId].entries || {};
+
+          let applied = 0;
+          const misses = [];
+          for (const lineNo of [...wantedLines].sort((a, b) => a - b)) {
+            const rec = records[lineNo - 1];
+            if (!rec) {
+              misses.push(lineNo);
+              continue;
+            }
+            entries[rec._fingerprint] = {
+              tags,
+              note: note || undefined,
+              lineNo,
+              updatedAt: nowIso(),
+              preview: (rec.content || "").slice(0, 200),
+            };
+            applied += 1;
+          }
+          overrides.sessions[sessionId].entries = entries;
+          await writeOverrides(cfg.overridesPath, overrides);
+
+          const state = await readState(cfg.statePath);
+          const tagRules = await loadTagRules(cfg.rulesPath, api.logger);
+          await withRunLock(cfg.statePath, api.logger, async () => {
+            await rebuildOneFile({
+              sessionsDir: cfg.sessionsDir,
+              relPath,
+              summaryRoot: cfg.summaryRoot,
+              archiveRoot: cfg.archiveRoot,
+              state,
+              maxTextLen: cfg.maxTextLen,
+              maxLinesPerChunk: cfg.maxLinesPerChunk,
+              timezone: cfg.timezone,
+              tagRules,
+              overrides,
+              full: true,
+              logger: api.logger,
+            });
+            await writeState(cfg.statePath, state);
+          });
+
+          console.log(JSON.stringify({
+            sessionId,
+            relPath,
+            applied,
+            misses,
+            tags,
+            overridesPath: cfg.overridesPath,
+          }, null, 2));
         });
     });
   },

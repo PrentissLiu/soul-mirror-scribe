@@ -13,6 +13,7 @@
 - Sessions：`~/.openclaw/agents/main/sessions/*.jsonl`
 - State：`~/.openclaw/memory/soul-mirror-scribe.state.json`
 - Tag Rules：`~/clawd/memory/state/session_tag_rules.json`
+- Tag Overrides：`~/clawd/memory/state/session_tag_overrides.json`
 - Timezone：`Asia/Shanghai`（可配置）
 
 ## 启用
@@ -50,6 +51,12 @@ openclaw soul-mirror scan
 实时追加（轮询）：
 ```bash
 openclaw soul-mirror watch --poll-ms 5000
+```
+
+手工打标（按记录序号，1-based）：
+```bash
+openclaw soul-mirror tag <session-id> --lines 12-15
+openclaw soul-mirror tag <session-id> --lines 2,8,19-23 --tags "favorite,important_fact"
 ```
 
 ## 插件自带编排脚本
@@ -123,6 +130,7 @@ qmd status
 - `--archive-root <path>`：档案库根目录
 - `--state-path <path>`：增量状态文件
 - `--rules-path <path>`：标签规则 JSON 文件
+- `--overrides-path <path>`：手工标签覆盖文件
 - `--max-files <n>`：每次最多处理 n 个文件
 - `--max-text-len <n>`：单条摘要最大长度
 - `--max-lines-per-chunk <n>`：单个输出 md 最多记录数（默认 80，建议 60~120）
