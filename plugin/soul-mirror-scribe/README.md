@@ -52,6 +52,45 @@ openclaw soul-mirror scan
 openclaw soul-mirror watch --poll-ms 5000
 ```
 
+## 插件自带编排脚本
+脚本位置：`plugin/soul-mirror-scribe/scripts/sync.sh`
+
+```bash
+cd ~/clawd/plugin/soul-mirror-scribe
+
+# 增量转写（可透传 scan 参数）
+./scripts/sync.sh scan -- --max-files 10 --quiet
+
+# 仅更新 qmd 文件索引
+./scripts/sync.sh update
+
+# 仅执行向量嵌入
+./scripts/sync.sh embed
+
+# 串行执行 scan + update + embed
+./scripts/sync.sh all
+```
+
+cron 管理：
+```bash
+# 安装默认计划（scan 5m / update 30m / embed 6h）
+./scripts/sync.sh install-cron
+
+# 查看当前脚本相关计划
+./scripts/sync.sh show-cron
+
+# 卸载脚本相关计划
+./scripts/sync.sh uninstall-cron
+```
+
+自定义 cron 表达式：
+```bash
+./scripts/sync.sh install-cron \
+  --scan "*/10 * * * *" \
+  --update "15 * * * *" \
+  --embed "40 */8 * * *"
+```
+
 ## 增量稳定性（v2）
 - 状态文件原子写（tmp + rename），降低中断导致状态损坏的概率。
 - 单实例锁（`statePath.lock`），避免多个 `scan/watch` 并发写同一份状态与输出。
