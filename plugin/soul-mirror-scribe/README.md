@@ -13,6 +13,7 @@
 - Sessions：`~/.openclaw/agents/main/sessions/*.jsonl`
 - State：`~/.openclaw/memory/soul-mirror-scribe.state.json`
 - Tag Rules：`~/clawd/memory/state/session_tag_rules.json`
+- Timezone：`Asia/Shanghai`（可配置）
 
 ## 启用
 ```bash
@@ -84,6 +85,7 @@ qmd status
 
 ## 标签与重要度
 - 每条摘要行会输出：`[TAGS:tag1,tag2] [IMP:high|medium|low]`
+- 时间会按配置时区输出（默认 `Asia/Shanghai`）
 - 规则来自：`memory/state/session_tag_rules.json`
 - 你可以直接修改关键词与标签，下一次 `scan` 会自动生效
 - 示例规则模板：`plugin/soul-mirror-scribe/session_tag_rules.example.json`

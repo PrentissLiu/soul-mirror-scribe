@@ -9,6 +9,7 @@ const DEFAULT_SUMMARY_ROOT = "~/clawd/memory/sessions";
 const DEFAULT_ARCHIVE_ROOT = "~/clawd/memory/sessions-archive";
 const DEFAULT_STATE_PATH = "~/.openclaw/memory/soul-mirror-scribe.state.json";
 const DEFAULT_RULES_PATH = "~/clawd/memory/state/session_tag_rules.json";
+const DEFAULT_TIMEZONE = "Asia/Shanghai";
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_MAX_TEXT_LEN = 420;
 const DEFAULT_MAX_LINES_PER_CHUNK = 80;
@@ -34,6 +35,32 @@ function resolveUserPath(input) {
 
 function nowIso() {
   return new Date().toISOString();
+}
+
+function safeDate(value) {
+  const d = new Date(value);
+  return Number.isNaN(d.valueOf()) ? new Date() : d;
+}
+
+function formatLocalDateTime(value, timezone) {
+  const d = safeDate(value);
+  const fmt = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: timezone,
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  // sv-SE => YYYY-MM-DD HH:mm:ss
+  return fmt.format(d);
+}
+
+function formatLocalHms(value, timezone) {
+  const text = formatLocalDateTime(value, timezone);
+  return text.slice(11, 19);
 }
 
 function safeJsonParse(line) {
@@ -246,11 +273,11 @@ function normalizeRecord(obj) {
   };
 }
 
-function ymdParts(iso) {
-  const d = new Date(iso);
-  const yyyy = String(d.getFullYear());
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
+function ymdParts(iso, timezone) {
+  const text = formatLocalDateTime(iso, timezone); // YYYY-MM-DD HH:mm:ss
+  const yyyy = text.slice(0, 4);
+  const mm = text.slice(5, 7);
+  const dd = text.slice(8, 10);
   const yy = yyyy.slice(-2);
   return { yyyy, mm, dd, yy };
 }
@@ -259,9 +286,9 @@ function sessionIdFromRel(relPath) {
   return path.basename(relPath, ".jsonl");
 }
 
-function toOutputPaths(summaryRoot, archiveRoot, relPath, firstIso, partIndex) {
+function toOutputPaths(summaryRoot, archiveRoot, relPath, firstIso, partIndex, timezone) {
   const sid = sessionIdFromRel(relPath);
-  const d = ymdParts(firstIso || nowIso());
+  const d = ymdParts(firstIso || nowIso(), timezone);
   const monthDir = `${d.yyyy}-${d.mm}`;
   const dayDir = `${d.yyyy}-${d.mm}-${d.dd}`;
   const partTag = `-p${String(partIndex).padStart(4, "0")}`;
@@ -279,8 +306,8 @@ async function ensureDirForFile(filePath) {
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
 }
 
-function summaryLine(rec) {
-  const ts = new Date(rec.ts).toISOString().slice(11, 19);
+function summaryLine(rec, timezone) {
+  const ts = formatLocalHms(rec.ts, timezone);
   const role = rec.role || "unknown";
   const body = rec.content || "(empty)";
   const tags = rec._tagInfo?.tags?.length ? rec._tagInfo.tags.join(",") : "none";
@@ -289,8 +316,8 @@ function summaryLine(rec) {
   return `- [TAGS:${tags}] [IMP:${imp}] [${ts}] ${role}: ${body}`;
 }
 
-function archiveBlock(rec) {
-  const ts = new Date(rec.ts).toISOString();
+function archiveBlock(rec, timezone) {
+  const ts = `${formatLocalDateTime(rec.ts, timezone)} (${timezone})`;
   const tags = rec._tagInfo?.tags?.length ? rec._tagInfo.tags.join(",") : "none";
   const imp = rec._tagInfo?.importanceRaw || "low";
   const hdr = `### ${ts} | ${rec.role}${rec.toolName ? `/${rec.toolName}` : ""}${rec.isError ? " | ERROR" : ""} | TAGS=${tags} | IMP=${imp}`;
@@ -309,6 +336,7 @@ function buildFrontMatter(opts) {
     `importance_raw: ${opts.importanceRaw || "low"}`,
     `tags_top: ${(opts.tagsTop || []).join(",")}`,
     `rules_version: ${opts.rulesVersion ?? 1}`,
+    `timezone: ${opts.timezone}`,
     `updated_at: ${opts.updatedAt}`,
     `line_count: ${opts.lineCount}`,
     `first_timestamp: ${opts.firstTs || ""}`,
@@ -397,6 +425,7 @@ async function rebuildOneFile(opts) {
     state,
     maxTextLen,
     maxLinesPerChunk,
+    timezone,
     tagRules,
     full,
     logger,
@@ -459,7 +488,7 @@ async function rebuildOneFile(opts) {
     const partLastTs = partRecords[partRecords.length - 1]?.ts || partFirstTs;
     const partTagsTop = topTags(partRecords);
     const partImportance = highestImportance(partRecords);
-    const out = toOutputPaths(summaryRoot, archiveRoot, relPath, partFirstTs, partIndex);
+    const out = toOutputPaths(summaryRoot, archiveRoot, relPath, partFirstTs, partIndex, timezone);
 
     await ensureDirForFile(out.summaryPath);
     await ensureDirForFile(out.archivePath);
@@ -469,13 +498,14 @@ async function rebuildOneFile(opts) {
         sessionId: out.sessionId,
         relPath,
         mode: "summary",
-        updatedAt: nowIso(),
+        timezone,
+        updatedAt: `${formatLocalDateTime(nowIso(), timezone)} (${timezone})`,
         lineCount: totalLines,
         importanceRaw: partImportance,
         tagsTop: partTagsTop,
         rulesVersion: tagRules.version,
-        firstTs: partFirstTs,
-        lastTs: partLastTs,
+        firstTs: `${formatLocalDateTime(partFirstTs, timezone)} (${timezone})`,
+        lastTs: `${formatLocalDateTime(partLastTs, timezone)} (${timezone})`,
       });
       await fsp.writeFile(out.summaryPath, `${fm}${summaryHeader()}`, "utf-8");
     }
@@ -484,19 +514,20 @@ async function rebuildOneFile(opts) {
         sessionId: out.sessionId,
         relPath,
         mode: "archive",
-        updatedAt: nowIso(),
+        timezone,
+        updatedAt: `${formatLocalDateTime(nowIso(), timezone)} (${timezone})`,
         lineCount: totalLines,
         importanceRaw: partImportance,
         tagsTop: partTagsTop,
         rulesVersion: tagRules.version,
-        firstTs: partFirstTs,
-        lastTs: partLastTs,
+        firstTs: `${formatLocalDateTime(partFirstTs, timezone)} (${timezone})`,
+        lastTs: `${formatLocalDateTime(partLastTs, timezone)} (${timezone})`,
       });
       await fsp.writeFile(out.archivePath, `${fm}${archiveHeader()}`, "utf-8");
     }
 
-    const summaryText = partRecords.map(summaryLine).join("\n") + "\n";
-    const archiveText = partRecords.map(archiveBlock).join("\n") + "\n";
+    const summaryText = partRecords.map((rec) => summaryLine(rec, timezone)).join("\n") + "\n";
+    const archiveText = partRecords.map((rec) => archiveBlock(rec, timezone)).join("\n") + "\n";
     await fsp.appendFile(out.summaryPath, summaryText, "utf-8");
     await fsp.appendFile(out.archivePath, archiveText, "utf-8");
     outputFiles.push({
@@ -531,6 +562,7 @@ async function runScan(opts) {
     summaryRoot,
     archiveRoot,
     statePath,
+    timezone,
     full,
     maxFiles,
     maxTextLen,
@@ -561,6 +593,7 @@ async function runScan(opts) {
         state,
         maxTextLen,
         maxLinesPerChunk,
+        timezone,
         tagRules,
         full,
         logger,
@@ -587,6 +620,7 @@ async function runScan(opts) {
     archiveRoot,
     statePath,
     rulesPath,
+    timezone,
     totalFiles: target.length,
     totalNewLines,
     rulesVersion: tagRules.version,
@@ -607,6 +641,7 @@ function createResolvedConfig(pluginConfig) {
     archiveRoot: resolveUserPath(cfg.archiveRoot || DEFAULT_ARCHIVE_ROOT),
     statePath: resolveUserPath(cfg.statePath || DEFAULT_STATE_PATH),
     rulesPath: resolveUserPath(cfg.rulesPath || DEFAULT_RULES_PATH),
+    timezone: typeof cfg.timezone === "string" && cfg.timezone.trim() ? cfg.timezone.trim() : DEFAULT_TIMEZONE,
     pollMs: parseNumber(cfg.pollMs, DEFAULT_POLL_MS),
     maxTextLen: parseNumber(cfg.maxTextLen, DEFAULT_MAX_TEXT_LEN),
     maxLinesPerChunk: parseNumber(cfg.maxLinesPerChunk, DEFAULT_MAX_LINES_PER_CHUNK),
@@ -642,6 +677,7 @@ export default {
             archiveRoot: cfg.archiveRoot,
             statePath: cfg.statePath,
             rulesPath: cfg.rulesPath,
+            timezone: cfg.timezone,
             rulesVersion: rules.version,
             rulesCount: rules.rules.length,
             trackedFiles: files.length,
@@ -678,6 +714,7 @@ export default {
             archiveRoot: cfg.archiveRoot,
             statePath: cfg.statePath,
             rulesPath: cfg.rulesPath,
+            timezone: cfg.timezone,
             full: Boolean(opts.full),
             maxFiles: opts.maxFiles ? Number(opts.maxFiles) : null,
             maxTextLen: cfg.maxTextLen,
@@ -723,10 +760,11 @@ export default {
               const result = await runScan({
                 sessionsDir: cfg.sessionsDir,
                 summaryRoot: cfg.summaryRoot,
-                archiveRoot: cfg.archiveRoot,
-                statePath: cfg.statePath,
-                rulesPath: cfg.rulesPath,
-                full: false,
+            archiveRoot: cfg.archiveRoot,
+            statePath: cfg.statePath,
+            rulesPath: cfg.rulesPath,
+            timezone: cfg.timezone,
+            full: false,
                 maxFiles: null,
                 maxTextLen: cfg.maxTextLen,
                 maxLinesPerChunk: cfg.maxLinesPerChunk,

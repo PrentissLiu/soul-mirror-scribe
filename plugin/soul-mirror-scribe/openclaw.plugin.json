@@ -11,6 +11,7 @@
       "archiveRoot": { "type": "string" },
       "statePath": { "type": "string" },
       "rulesPath": { "type": "string" },
+      "timezone": { "type": "string" },
       "pollMs": { "type": "number" },
       "maxTextLen": { "type": "number" },
       "maxLinesPerChunk": { "type": "number" }
