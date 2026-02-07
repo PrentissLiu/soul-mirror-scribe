@@ -52,6 +52,12 @@ openclaw soul-mirror scan
 openclaw soul-mirror watch --poll-ms 5000
 ```
 
+## 增量稳定性（v2）
+- 状态文件原子写（tmp + rename），降低中断导致状态损坏的概率。
+- 单实例锁（`statePath.lock`），避免多个 `scan/watch` 并发写同一份状态与输出。
+- append 幂等 marker，重复触发不会重复写入同一批消息。
+- 检测源 jsonl 截断/回退后自动重建该 session 分片，避免偏移错位。
+
 ## 开始索引（推荐日常流程）
 ```bash
 cd ~/clawd

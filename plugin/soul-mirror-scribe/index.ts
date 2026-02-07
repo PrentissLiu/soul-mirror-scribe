@@ -3,6 +3,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 
 const DEFAULT_SESSIONS_DIR = "~/.openclaw/agents/main/sessions";
 const DEFAULT_SUMMARY_ROOT = "~/clawd/memory/sessions";
@@ -13,6 +14,7 @@ const DEFAULT_TIMEZONE = "Asia/Shanghai";
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_MAX_TEXT_LEN = 420;
 const DEFAULT_MAX_LINES_PER_CHUNK = 80;
+const LOCK_STALE_MS = 10 * 60 * 1000;
 const IMPORTANCE_LEVELS = ["low", "medium", "high"];
 
 const BUILTIN_TAG_RULES = {
@@ -306,6 +308,66 @@ async function ensureDirForFile(filePath) {
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
 }
 
+async function walkFiles(dir) {
+  const out = [];
+  const stack = [dir];
+  while (stack.length) {
+    const current = stack.pop();
+    let ents = [];
+    try {
+      ents = await fsp.readdir(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of ents) {
+      const abs = path.join(current, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(abs);
+      } else if (ent.isFile()) {
+        out.push(abs);
+      }
+    }
+  }
+  return out;
+}
+
+function hashParts(parts) {
+  const h = crypto.createHash("sha1");
+  for (const part of parts) h.update(String(part ?? ""));
+  return h.digest("hex");
+}
+
+async function readTail(filePath, maxBytes = 65536) {
+  try {
+    const stat = await fsp.stat(filePath);
+    const size = stat.size;
+    if (size <= 0) return "";
+    const start = Math.max(0, size - maxBytes);
+    const fh = await fsp.open(filePath, "r");
+    try {
+      const len = size - start;
+      const buf = Buffer.alloc(len);
+      await fh.read(buf, 0, len, start);
+      return buf.toString("utf-8");
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return "";
+  }
+}
+
+function buildPartMarker(relPath, partIndex, batchHash, nextOffset, recordCount) {
+  return `<!-- soul-mirror: file=${relPath} part=${partIndex} offset=${nextOffset} count=${recordCount} hash=${batchHash} -->`;
+}
+
+async function appendIfMissingMarker(filePath, marker, payload) {
+  const tail = await readTail(filePath);
+  if (tail.includes(marker)) return { appended: false };
+  await fsp.appendFile(filePath, `${payload}\n${marker}\n`, "utf-8");
+  return { appended: true };
+}
+
 function summaryLine(rec, timezone) {
   const ts = formatLocalHms(rec.ts, timezone);
   const role = rec.role || "unknown";
@@ -379,10 +441,49 @@ async function readState(statePath) {
 async function writeState(statePath, state) {
   await ensureDirForFile(statePath);
   const payload = {
+    version: 2,
     files: state.files || {},
     updatedAt: nowIso(),
   };
-  await fsp.writeFile(statePath, JSON.stringify(payload, null, 2), "utf-8");
+  const tmpPath = `${statePath}.tmp-${process.pid}-${Date.now()}`;
+  await fsp.writeFile(tmpPath, JSON.stringify(payload, null, 2), "utf-8");
+  await fsp.rename(tmpPath, statePath);
+}
+
+async function withRunLock(statePath, logger, fn) {
+  const lockPath = `${statePath}.lock`;
+  await ensureDirForFile(lockPath);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      const fh = await fsp.open(lockPath, "wx");
+      try {
+        await fh.writeFile(JSON.stringify({ pid: process.pid, ts: Date.now() }), "utf-8");
+      } finally {
+        await fh.close();
+      }
+      try {
+        return await fn();
+      } finally {
+        await fsp.unlink(lockPath).catch(() => {});
+      }
+    } catch (err) {
+      const code = err && typeof err === "object" ? err.code : null;
+      if (code !== "EEXIST") throw err;
+      try {
+        const stat = await fsp.stat(lockPath);
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          await fsp.unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch {}
+      if (attempt === 19) {
+        throw new Error(`lock busy: ${lockPath}`);
+      }
+      logger?.debug?.(`[soul-mirror] waiting lock ${attempt + 1}/20`);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+  throw new Error(`lock unavailable: ${lockPath}`);
 }
 
 async function listSessionJsonl(sessionsDir) {
@@ -400,8 +501,11 @@ async function listSessionJsonl(sessionsDir) {
 async function readDeltaLines(filePath, startOffset) {
   const stat = await fsp.stat(filePath);
   const size = stat.size;
-  if (startOffset >= size) {
-    return { lines: [], nextOffset: size, mtimeMs: stat.mtimeMs, size };
+  if (startOffset > size) {
+    return { lines: [], nextOffset: size, mtimeMs: stat.mtimeMs, size, truncated: true };
+  }
+  if (startOffset === size) {
+    return { lines: [], nextOffset: size, mtimeMs: stat.mtimeMs, size, truncated: false };
   }
   const fh = await fsp.open(filePath, "r");
   try {
@@ -410,7 +514,7 @@ async function readDeltaLines(filePath, startOffset) {
     await fh.read(buffer, 0, len, startOffset);
     const text = buffer.toString("utf-8");
     const lines = text.split(/\r?\n/).filter((x) => x.trim().length > 0);
-    return { lines, nextOffset: size, mtimeMs: stat.mtimeMs, size };
+    return { lines, nextOffset: size, mtimeMs: stat.mtimeMs, size, truncated: false };
   } finally {
     await fh.close();
   }
@@ -432,13 +536,27 @@ async function rebuildOneFile(opts) {
   } = opts;
 
   const abs = path.join(sessionsDir, relPath);
-  const prev = state.files[relPath] || { offset: 0, lines: 0 };
-  const startOffset = full ? 0 : Number(prev.offset || 0);
+  const prev = state.files[relPath] || { offset: 0, lines: 0, size: 0 };
+  const forceReset = !full && Number(prev.offset || 0) > Number(prev.size || 0);
+  const startOffset = full || forceReset ? 0 : Number(prev.offset || 0);
   const delta = await readDeltaLines(abs, startOffset);
+  const rebuildFromZero = full || forceReset || delta.truncated;
+
+  if (rebuildFromZero) {
+    const sid = sessionIdFromRel(relPath);
+    const globRoots = [summaryRoot, archiveRoot];
+    for (const root of globRoots) {
+      const hit = (await walkFiles(root)).filter((filePath) => filePath.endsWith(".md") && filePath.includes(sid));
+      for (const filePath of hit) {
+        await fsp.unlink(filePath).catch(() => {});
+      }
+    }
+  }
+
   if (delta.lines.length === 0) {
     state.files[relPath] = {
       offset: delta.nextOffset,
-      lines: prev.lines || 0,
+      lines: rebuildFromZero ? 0 : prev.lines || 0,
       mtimeMs: delta.mtimeMs,
       size: delta.size,
     };
@@ -469,8 +587,9 @@ async function rebuildOneFile(opts) {
     return { relPath, newLines: 0, skipped: true };
   }
 
-  const totalLines = Number(prev.lines || 0) + normalized.length;
-  const startLineIndex = Number(prev.lines || 0);
+  const prevLines = rebuildFromZero ? 0 : Number(prev.lines || 0);
+  const totalLines = prevLines + normalized.length;
+  const startLineIndex = prevLines;
   const groups = new Map();
   for (let i = 0; i < normalized.length; i += 1) {
     const globalLineIndex = startLineIndex + i;
@@ -526,10 +645,12 @@ async function rebuildOneFile(opts) {
       await fsp.writeFile(out.archivePath, `${fm}${archiveHeader()}`, "utf-8");
     }
 
-    const summaryText = partRecords.map((rec) => summaryLine(rec, timezone)).join("\n") + "\n";
-    const archiveText = partRecords.map((rec) => archiveBlock(rec, timezone)).join("\n") + "\n";
-    await fsp.appendFile(out.summaryPath, summaryText, "utf-8");
-    await fsp.appendFile(out.archivePath, archiveText, "utf-8");
+    const batchHash = hashParts(partRecords.map((rec) => `${rec.id}|${rec.ts}|${rec.role}|${rec.toolName || ""}|${rec.content}`));
+    const marker = buildPartMarker(relPath, partIndex, batchHash, delta.nextOffset, partRecords.length);
+    const summaryText = partRecords.map((rec) => summaryLine(rec, timezone)).join("\n");
+    const archiveText = partRecords.map((rec) => archiveBlock(rec, timezone)).join("\n");
+    await appendIfMissingMarker(out.summaryPath, marker, `${summaryText}\n`);
+    await appendIfMissingMarker(out.archivePath, marker, `${archiveText}\n`);
     outputFiles.push({
       partIndex,
       summaryPath: out.summaryPath,
@@ -571,61 +692,63 @@ async function runScan(opts) {
     logger,
   } = opts;
 
-  const state = await readState(statePath);
-  if (full) state.files = {};
-  const tagRules = await loadTagRules(rulesPath, logger);
+  return withRunLock(statePath, logger, async () => {
+    const state = await readState(statePath);
+    if (full) state.files = {};
+    const tagRules = await loadTagRules(rulesPath, logger);
 
-  const allFiles = await listSessionJsonl(sessionsDir);
-  const target = Number.isFinite(maxFiles) && maxFiles > 0 ? allFiles.slice(0, maxFiles) : allFiles;
+    const allFiles = await listSessionJsonl(sessionsDir);
+    const target = Number.isFinite(maxFiles) && maxFiles > 0 ? allFiles.slice(0, maxFiles) : allFiles;
 
-  let totalNewLines = 0;
-  const files = [];
-  const errors = [];
+    let totalNewLines = 0;
+    const files = [];
+    const errors = [];
 
-  for (let i = 0; i < target.length; i += 1) {
-    const relPath = target[i];
-    try {
-      const result = await rebuildOneFile({
-        sessionsDir,
-        relPath,
-        summaryRoot,
-        archiveRoot,
-        state,
-        maxTextLen,
-        maxLinesPerChunk,
-        timezone,
-        tagRules,
-        full,
-        logger,
-      });
-      files.push(result);
-      totalNewLines += result.newLines || 0;
-      if (!opts.quiet) {
-        console.log(`[soul-mirror] ${i + 1}/${target.length} ${relPath} +${result.newLines || 0}`);
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      errors.push(`${relPath}: ${message}`);
-      if (!opts.quiet) {
-        console.log(`[soul-mirror] ${i + 1}/${target.length} ${relPath} ERROR: ${message}`);
+    for (let i = 0; i < target.length; i += 1) {
+      const relPath = target[i];
+      try {
+        const result = await rebuildOneFile({
+          sessionsDir,
+          relPath,
+          summaryRoot,
+          archiveRoot,
+          state,
+          maxTextLen,
+          maxLinesPerChunk,
+          timezone,
+          tagRules,
+          full,
+          logger,
+        });
+        files.push(result);
+        totalNewLines += result.newLines || 0;
+        if (!opts.quiet) {
+          console.log(`[soul-mirror] ${i + 1}/${target.length} ${relPath} +${result.newLines || 0}`);
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        errors.push(`${relPath}: ${message}`);
+        if (!opts.quiet) {
+          console.log(`[soul-mirror] ${i + 1}/${target.length} ${relPath} ERROR: ${message}`);
+        }
       }
     }
-  }
 
-  await writeState(statePath, state);
+    await writeState(statePath, state);
 
-  return {
-    sessionsDir,
-    summaryRoot,
-    archiveRoot,
-    statePath,
-    rulesPath,
-    timezone,
-    totalFiles: target.length,
-    totalNewLines,
-    rulesVersion: tagRules.version,
-    errors,
-  };
+    return {
+      sessionsDir,
+      summaryRoot,
+      archiveRoot,
+      statePath,
+      rulesPath,
+      timezone,
+      totalFiles: target.length,
+      totalNewLines,
+      rulesVersion: tagRules.version,
+      errors,
+    };
+  });
 }
 
 function parseNumber(input, fallback) {
