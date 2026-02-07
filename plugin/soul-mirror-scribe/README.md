@@ -139,6 +139,11 @@ qmd status
 cp ~/clawd/plugin/soul-mirror-scribe/session_tag_rules.example.json ~/clawd/memory/state/session_tag_rules.json
 ```
 
+## 双层模板（给 qmd 更友好）
+- 摘要馆每个增量块会先输出结构化摘要：`[HIGHLIGHT] [DECISION] [TODO] [RISK] [CORRECTION]`
+- 然后再输出完整逐行记录（仍保留 `[TAGS] [IMP]`）
+- 档案库继续保留完整记录 + `<details>` raw json，作为排障层
+
 ## 建议的 qmd 接入
 1. qmd 默认只索引 `~/clawd/memory/sessions`
 2. 需要排障时，临时把 `~/clawd/memory/sessions-archive` 加入索引

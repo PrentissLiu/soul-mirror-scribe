@@ -412,7 +412,11 @@ function summaryHeader() {
   return [
     "# 会话摘要",
     "",
-    "## 核心对话片段",
+    "## 结构化摘要（检索优先）",
+    "",
+    "> 每次增量写入会先追加结构化摘要块，再追加逐行记录块。",
+    "",
+    "## 逐行片段",
     "",
   ].join("\n");
 }
@@ -423,6 +427,56 @@ function archiveHeader() {
     "",
     "## 逐条记录",
     "",
+  ].join("\n");
+}
+
+function linePreview(rec, timezone, maxLen = 180) {
+  const ts = formatLocalHms(rec.ts, timezone);
+  const role = rec.role || "unknown";
+  const tool = rec.toolName ? `/${rec.toolName}` : "";
+  const text = (rec.content || "(empty)").slice(0, maxLen);
+  return `- [${ts}] ${role}${tool}: ${text}`;
+}
+
+function selectByTag(records, tag, limit = 6) {
+  const out = [];
+  for (const rec of records) {
+    if ((rec._tagInfo?.tags || []).includes(tag)) out.push(rec);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function selectHighImportance(records, limit = 8) {
+  const out = [];
+  for (const rec of records) {
+    if ((rec._tagInfo?.importanceRaw || "low") === "high") out.push(rec);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function sectionBlock(title, key, records, timezone) {
+  const head = `### [${key}] ${title}`;
+  if (!records || records.length === 0) return `${head}\n\n- 无\n`;
+  const lines = records.map((rec) => linePreview(rec, timezone)).join("\n");
+  return `${head}\n\n${lines}\n`;
+}
+
+function structuredSummaryBlock(partRecords, timezone) {
+  const high = selectHighImportance(partRecords, 8);
+  const decisions = selectByTag(partRecords, "decision", 6);
+  const todos = selectByTag(partRecords, "todo", 6);
+  const risks = selectByTag(partRecords, "risk", 6);
+  const corrections = selectByTag(partRecords, "correction", 6);
+  return [
+    "## 增量摘要块",
+    "",
+    sectionBlock("高优先信息", "HIGHLIGHT", high, timezone),
+    sectionBlock("关键决策", "DECISION", decisions, timezone),
+    sectionBlock("待办推进", "TODO", todos, timezone),
+    sectionBlock("风险与报错", "RISK", risks, timezone),
+    sectionBlock("修正与更正", "CORRECTION", corrections, timezone),
   ].join("\n");
 }
 
@@ -647,7 +701,9 @@ async function rebuildOneFile(opts) {
 
     const batchHash = hashParts(partRecords.map((rec) => `${rec.id}|${rec.ts}|${rec.role}|${rec.toolName || ""}|${rec.content}`));
     const marker = buildPartMarker(relPath, partIndex, batchHash, delta.nextOffset, partRecords.length);
-    const summaryText = partRecords.map((rec) => summaryLine(rec, timezone)).join("\n");
+    const summaryStructured = structuredSummaryBlock(partRecords, timezone);
+    const summaryLines = partRecords.map((rec) => summaryLine(rec, timezone)).join("\n");
+    const summaryText = `${summaryStructured}\n\n### 原始逐行记录\n\n${summaryLines}`;
     const archiveText = partRecords.map((rec) => archiveBlock(rec, timezone)).join("\n");
     await appendIfMissingMarker(out.summaryPath, marker, `${summaryText}\n`);
     await appendIfMissingMarker(out.archivePath, marker, `${archiveText}\n`);
