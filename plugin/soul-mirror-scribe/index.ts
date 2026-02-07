@@ -15,6 +15,8 @@ const DEFAULT_RULES_PATH = "~/clawd/memory/state/session_tag_rules.json";
 const DEFAULT_OVERRIDES_PATH = "~/clawd/memory/state/session_tag_overrides.json";
 const DEFAULT_TIMEZONE = "Asia/Shanghai";
 const DEFAULT_SUMMARY_AGENT = "shadow";
+const DEFAULT_QMD_BIN = "qmd";
+const DEFAULT_QMD_COLLECTION = "memory-sessions";
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_MAX_TEXT_LEN = 420;
 const DEFAULT_MAX_LINES_PER_CHUNK = 80;
@@ -610,6 +612,36 @@ function replaceSummaryBlock(markdown, summaryBlock) {
   return `${summaryBlock}\n\n${markdown}`;
 }
 
+function parseQmdUri(uri) {
+  const m = String(uri || "").match(/^qmd:\/\/([^/]+)\/(.+)$/);
+  if (!m) return null;
+  return { collection: m[1], relPath: m[2] };
+}
+
+async function runQmdJson(qmdBin, args) {
+  const run = promisify(execFile);
+  const { stdout } = await run(qmdBin, args, {
+    timeout: 180_000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  const parsed = extractJsonFromStdout(stdout);
+  if (!parsed) throw new Error(`qmd json parse failed: ${args.join(" ")}`);
+  return parsed;
+}
+
+function filePartIndexFromRel(relPath) {
+  const m = String(relPath || "").match(/-p(\d+)\.md$/);
+  return m ? Number(m[1]) : null;
+}
+
+function buildNeighborRelPath(relPath, delta) {
+  const idx = filePartIndexFromRel(relPath);
+  if (idx == null) return null;
+  const next = idx + delta;
+  if (next < 0) return null;
+  return relPath.replace(/-p\d+\.md$/, `-p${String(next).padStart(4, "0")}.md`);
+}
+
 function toneHint(tone) {
   if (tone === "warm") return "语气要温暖、有陪伴感，但保持事实准确和克制。";
   if (tone === "strict") return "语气要专业、简洁、工程化，避免抒情。";
@@ -1118,6 +1150,8 @@ function createResolvedConfig(pluginConfig) {
     rulesPath: resolveUserPath(cfg.rulesPath || DEFAULT_RULES_PATH),
     overridesPath: resolveUserPath(cfg.overridesPath || DEFAULT_OVERRIDES_PATH),
     timezone: typeof cfg.timezone === "string" && cfg.timezone.trim() ? cfg.timezone.trim() : DEFAULT_TIMEZONE,
+    qmdBin: typeof cfg.qmdBin === "string" && cfg.qmdBin.trim() ? cfg.qmdBin.trim() : DEFAULT_QMD_BIN,
+    qmdCollection: typeof cfg.qmdCollection === "string" && cfg.qmdCollection.trim() ? cfg.qmdCollection.trim() : DEFAULT_QMD_COLLECTION,
     pollMs: parseNumber(cfg.pollMs, DEFAULT_POLL_MS),
     maxTextLen: parseNumber(cfg.maxTextLen, DEFAULT_MAX_TEXT_LEN),
     maxLinesPerChunk: parseNumber(cfg.maxLinesPerChunk, DEFAULT_MAX_LINES_PER_CHUNK),
@@ -1442,6 +1476,121 @@ export default {
             usedLlm: !fallbackLocal,
             errors,
           }, null, 2));
+        });
+
+      cmd
+        .command("search <query>")
+        .description("Search memory-sessions and optionally expand related memory")
+        .option("-n, --top-n <n>", "Primary results count", "6")
+        .option("--with-related", "Include related memory expansion")
+        .option("--related-n <n>", "Related results count", "8")
+        .option("--qmd-bin <bin>", "qmd binary path")
+        .option("--collection <name>", "qmd collection name (default memory-sessions)")
+        .option("--json", "Output JSON")
+        .action(async (query, opts) => {
+          const cfg = createResolvedConfig(api.pluginConfig);
+          if (opts.qmdBin) cfg.qmdBin = opts.qmdBin;
+          if (opts.collection) cfg.qmdCollection = opts.collection;
+          const topN = Math.max(1, Number(opts.topN || 6));
+          const relatedN = Math.max(1, Number(opts.relatedN || 8));
+
+          const primary = await runQmdJson(cfg.qmdBin, [
+            "search",
+            String(query),
+            "--json",
+            "-n",
+            String(topN),
+            "-c",
+            cfg.qmdCollection,
+          ]);
+
+          const primaryList = Array.isArray(primary) ? primary : [];
+          const seen = new Set(primaryList.map((x) => x?.file).filter(Boolean));
+          const related = [];
+
+          if (opts.withRelated) {
+            // 1) semantic expansion
+            const vec = await runQmdJson(cfg.qmdBin, [
+              "vsearch",
+              String(query),
+              "--json",
+              "-n",
+              String(relatedN * 2),
+              "-c",
+              cfg.qmdCollection,
+            ]).catch(() => []);
+            const vecList = Array.isArray(vec) ? vec : [];
+            for (const item of vecList) {
+              if (!item?.file || seen.has(item.file)) continue;
+              seen.add(item.file);
+              related.push({ ...item, reason: "semantic-neighbor" });
+              if (related.length >= relatedN) break;
+            }
+
+            // 2) same-session adjacent parts
+            if (related.length < relatedN) {
+              for (const item of primaryList) {
+                const parsed = parseQmdUri(item?.file);
+                if (!parsed || parsed.collection !== cfg.qmdCollection) continue;
+                for (const d of [-1, 1]) {
+                  const neighborRel = buildNeighborRelPath(parsed.relPath, d);
+                  if (!neighborRel) continue;
+                  const neighborUri = `qmd://${parsed.collection}/${neighborRel}`;
+                  if (seen.has(neighborUri)) continue;
+                  const localPath = path.join(cfg.summaryRoot, neighborRel);
+                  if (!fs.existsSync(localPath)) continue;
+                  seen.add(neighborUri);
+                  related.push({
+                    docid: null,
+                    score: null,
+                    file: neighborUri,
+                    title: "会话摘要",
+                    snippet: `邻近分片：${path.basename(neighborRel)}`,
+                    reason: "adjacent-part",
+                  });
+                  if (related.length >= relatedN) break;
+                }
+                if (related.length >= relatedN) break;
+              }
+            }
+          }
+
+          const payload = {
+            query,
+            collection: cfg.qmdCollection,
+            primary: primaryList,
+            related,
+          };
+
+          if (opts.json) {
+            console.log(JSON.stringify(payload, null, 2));
+            return;
+          }
+
+          console.log(`Query: ${query}`);
+          console.log(`Collection: ${cfg.qmdCollection}`);
+          console.log("");
+          console.log("Primary:");
+          if (primaryList.length === 0) {
+            console.log("- (no results)");
+          } else {
+            for (const item of primaryList) {
+              console.log(`- ${item.file} | score=${item.score ?? "n/a"}`);
+              if (item.snippet) console.log(`  ${String(item.snippet).replace(/\s+/g, " ").slice(0, 220)}`);
+            }
+          }
+          if (opts.withRelated) {
+            console.log("");
+            console.log("Related:");
+            if (related.length === 0) {
+              console.log("- (no related results)");
+            } else {
+              for (const item of related) {
+                console.log(`- ${item.file} | reason=${item.reason || "n/a"} | score=${item.score ?? "n/a"}`);
+                if (item.snippet) console.log(`  ${String(item.snippet).replace(/\s+/g, " ").slice(0, 220)}`);
+              }
+            }
+          }
         });
     });
   },

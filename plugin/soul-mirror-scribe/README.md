@@ -67,6 +67,13 @@ openclaw soul-mirror summarize <session-id> --agent shadow
 openclaw soul-mirror summarize <session-id> --fallback-local
 ```
 
+相关记忆搜索（两跳）：
+```bash
+openclaw soul-mirror search "吃饭"
+openclaw soul-mirror search "吃饭" --with-related
+openclaw soul-mirror search "吃饭" --with-related --json
+```
+
 ## 插件自带编排脚本
 脚本位置：`plugin/soul-mirror-scribe/scripts/sync.sh`
 
@@ -139,6 +146,8 @@ qmd status
 - `--state-path <path>`：增量状态文件
 - `--rules-path <path>`：标签规则 JSON 文件
 - `--overrides-path <path>`：手工标签覆盖文件
+- `--qmd-bin <bin>`：qmd 可执行文件（默认 `qmd`）
+- `--collection <name>`：qmd 集合名（默认 `memory-sessions`）
 - `--max-files <n>`：每次最多处理 n 个文件
 - `--max-text-len <n>`：单条摘要最大长度
 - `--max-lines-per-chunk <n>`：单个输出 md 最多记录数（默认 80，建议 60~120）

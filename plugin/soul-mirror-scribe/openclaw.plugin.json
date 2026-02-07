@@ -13,6 +13,8 @@
       "rulesPath": { "type": "string" },
       "overridesPath": { "type": "string" },
       "timezone": { "type": "string" },
+      "qmdBin": { "type": "string" },
+      "qmdCollection": { "type": "string" },
       "pollMs": { "type": "number" },
       "maxTextLen": { "type": "number" },
       "maxLinesPerChunk": { "type": "number" }
