@@ -1,0 +1,85 @@
+# soul-mirror-scribe
+
+把 `sessions/*.jsonl` 转成两套 Markdown：
+- 摘要馆（给 qmd 默认索引）
+- 档案库（带 `<details>` 原始 JSON，排障时再查）
+
+## 目录约定
+默认输出：
+- 摘要馆：`~/clawd/memory/sessions/YYYY-MM/YYYY-MM-DD/YY-MM-DD-<session-id>.md`
+- 档案库：`~/clawd/memory/sessions-archive/YYYY-MM/YYYY-MM-DD/YY-MM-DD-<session-id>.md`
+
+默认输入与状态：
+- Sessions：`~/.openclaw/agents/main/sessions/*.jsonl`
+- State：`~/.openclaw/memory/soul-mirror-scribe.state.json`
+
+## 启用
+```bash
+openclaw plugins enable soul-mirror-scribe
+```
+
+`~/.openclaw/openclaw.json` 中插件路径应包含：
+```json
+"plugins": {
+  "load": {
+    "paths": [
+      "/Users/hackmac/clawd/plugin/soul-mirror-scribe"
+    ]
+  }
+}
+```
+
+## 命令
+查看状态：
+```bash
+openclaw soul-mirror status
+```
+
+全量扫描：
+```bash
+openclaw soul-mirror scan --full
+```
+
+增量扫描：
+```bash
+openclaw soul-mirror scan
+```
+
+实时追加（轮询）：
+```bash
+openclaw soul-mirror watch --poll-ms 5000
+```
+
+## 开始索引（推荐日常流程）
+```bash
+cd ~/clawd
+
+# 1) 先把最新 session 转成 md（增量）
+openclaw soul-mirror scan
+
+# 2) 更新 qmd 文件索引（集合文件清单）
+qmd update
+
+# 3) 跑向量嵌入（语义检索）
+qmd embed
+```
+
+查看索引状态：
+```bash
+qmd collection list
+qmd status
+```
+
+## 常用参数
+- `--sessions-dir <path>`：输入 JSONL 目录
+- `--summary-root <path>`：摘要馆根目录
+- `--archive-root <path>`：档案库根目录
+- `--state-path <path>`：增量状态文件
+- `--max-files <n>`：每次最多处理 n 个文件
+- `--max-text-len <n>`：单条摘要最大长度
+- `--max-lines-per-chunk <n>`：单个输出 md 最多记录数（默认 80，建议 60~120）
+- `--quiet`：扫描时减少输出
+
+## 建议的 qmd 接入
+1. qmd 默认只索引 `~/clawd/memory/sessions`
+2. 需要排障时，临时把 `~/clawd/memory/sessions-archive` 加入索引

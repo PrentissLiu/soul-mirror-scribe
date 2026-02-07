@@ -1,0 +1,18 @@
+{
+  "id": "soul-mirror-scribe",
+  "name": "Soul Mirror Scribe",
+  "kind": "memory",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "sessionsDir": { "type": "string" },
+      "summaryRoot": { "type": "string" },
+      "archiveRoot": { "type": "string" },
+      "statePath": { "type": "string" },
+      "pollMs": { "type": "number" },
+      "maxTextLen": { "type": "number" },
+      "maxLinesPerChunk": { "type": "number" }
+    }
+  }
+}
