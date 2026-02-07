@@ -463,6 +463,13 @@ function archiveHeader() {
   return [
     "# 会话完整档案",
     "",
+    "<!-- SUMMARY_START -->",
+    "## 归档摘要",
+    "",
+    "- 尚未生成总结，可运行 `openclaw soul-mirror summarize <session-id>` 生成。",
+    "",
+    "<!-- SUMMARY_END -->",
+    "",
     "## 逐条记录",
     "",
   ].join("\n");
@@ -516,6 +523,88 @@ function structuredSummaryBlock(partRecords, timezone) {
     sectionBlock("风险与报错", "RISK", risks, timezone),
     sectionBlock("修正与更正", "CORRECTION", corrections, timezone),
   ].join("\n");
+}
+
+function chooseRecords(records, pred, limit = 6) {
+  const out = [];
+  for (const rec of records) {
+    if (pred(rec)) out.push(rec);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function makeBulletList(records, timezone, fallback = "- 无") {
+  if (!records || records.length === 0) return fallback;
+  return records.map((rec) => linePreview(rec, timezone, 160)).join("\n");
+}
+
+function buildNarrativeSummary(partRecords, timezone, sessionId, partIndex, tone = "balanced") {
+  const decisions = chooseRecords(partRecords, (r) => (r._tagInfo?.tags || []).includes("decision"), 5);
+  const todos = chooseRecords(partRecords, (r) => (r._tagInfo?.tags || []).includes("todo"), 5);
+  const risks = chooseRecords(partRecords, (r) => (r._tagInfo?.tags || []).includes("risk"), 5);
+  const corrections = chooseRecords(partRecords, (r) => (r._tagInfo?.tags || []).includes("correction"), 5);
+  const prefs = chooseRecords(partRecords, (r) => (r._tagInfo?.tags || []).includes("preference"), 5);
+  const firstTs = partRecords[0]?.ts || nowIso();
+  const lastTs = partRecords[partRecords.length - 1]?.ts || firstTs;
+  const styleLine = tone === "warm"
+    ? "语气：更温柔、更有陪伴感；保留事实准确。"
+    : tone === "strict"
+      ? "语气：客观、紧凑、工程导向。"
+      : "语气：知性 + 情感平衡，优先事实与可行动项。";
+  return [
+    "<!-- SUMMARY_START -->",
+    "## 归档摘要（可重写）",
+    "",
+    `- Session: \`${sessionId}\` / Part: \`${String(partIndex).padStart(4, "0")}\``,
+    `- 时间范围: ${formatLocalDateTime(firstTs, timezone)} ~ ${formatLocalDateTime(lastTs, timezone)} (${timezone})`,
+    `- ${styleLine}`,
+    "",
+    "### 一句话总览",
+    "",
+    `- 这段会话主要围绕「${sessionId}」展开，共计 ${partRecords.length} 条记录，重点覆盖决策推进、风险排查与后续行动闭环。`,
+    "",
+    "### 关键决策",
+    "",
+    makeBulletList(decisions, timezone),
+    "",
+    "### 待办推进",
+    "",
+    makeBulletList(todos, timezone),
+    "",
+    "### 风险与阻塞",
+    "",
+    makeBulletList(risks, timezone),
+    "",
+    "### 修正与澄清",
+    "",
+    makeBulletList(corrections, timezone),
+    "",
+    "### 偏好与长期记忆点",
+    "",
+    makeBulletList(prefs, timezone),
+    "",
+    "<!-- SUMMARY_END -->",
+  ].join("\n");
+}
+
+function replaceSummaryBlock(markdown, summaryBlock) {
+  const start = "<!-- SUMMARY_START -->";
+  const end = "<!-- SUMMARY_END -->";
+  const s = markdown.indexOf(start);
+  const e = markdown.indexOf(end);
+  if (s >= 0 && e > s) {
+    const tail = markdown.slice(e + end.length);
+    return `${markdown.slice(0, s)}${summaryBlock}${tail}`;
+  }
+  if (markdown.startsWith("---\n")) {
+    const fmEnd = markdown.indexOf("\n---\n", 4);
+    if (fmEnd > 0) {
+      const insertPos = fmEnd + 5;
+      return `${markdown.slice(0, insertPos)}\n${summaryBlock}\n\n${markdown.slice(insertPos)}`;
+    }
+  }
+  return `${summaryBlock}\n\n${markdown}`;
 }
 
 async function readState(statePath) {
@@ -646,6 +735,18 @@ async function readAllSessionRecords(absJsonlPath) {
     records.push(rec);
   }
   return records;
+}
+
+function parsePartIndexFromPath(filePath) {
+  const m = filePath.match(/-p(\d+)\.md$/);
+  if (!m) return 0;
+  return Number(m[1]) || 0;
+}
+
+async function listSessionArchiveFiles(archiveRoot, sessionId) {
+  const files = (await walkFiles(archiveRoot)).filter((filePath) => filePath.endsWith(".md") && filePath.includes(sessionId));
+  files.sort((a, b) => parsePartIndexFromPath(a) - parsePartIndexFromPath(b) || a.localeCompare(b));
+  return files;
 }
 
 async function rebuildOneFile(opts) {
@@ -1151,6 +1252,61 @@ export default {
             misses,
             tags,
             overridesPath: cfg.overridesPath,
+          }, null, 2));
+        });
+
+      cmd
+        .command("summarize <sessionId>")
+        .description("Regenerate archive summary block for a session (all parts)")
+        .option("--tone <style>", "Summary tone: balanced|warm|strict", "balanced")
+        .option("--sessions-dir <path>", "Sessions directory")
+        .option("--archive-root <path>", "Archive output root")
+        .option("--state-path <path>", "State file path")
+        .option("--max-lines-per-chunk <n>", "Maximum records per output markdown file")
+        .action(async (sessionId, opts) => {
+          const cfg = createResolvedConfig(api.pluginConfig);
+          if (opts.sessionsDir) cfg.sessionsDir = resolveUserPath(opts.sessionsDir);
+          if (opts.archiveRoot) cfg.archiveRoot = resolveUserPath(opts.archiveRoot);
+          if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
+          if (opts.maxLinesPerChunk) cfg.maxLinesPerChunk = parseNumber(opts.maxLinesPerChunk, cfg.maxLinesPerChunk);
+          const tone = ["balanced", "warm", "strict"].includes(String(opts.tone || "")) ? String(opts.tone) : "balanced";
+
+          const relPath = `${sessionId}.jsonl`;
+          const absPath = path.join(cfg.sessionsDir, relPath);
+          const records = await readAllSessionRecords(absPath);
+          if (records.length === 0) throw new Error(`no records parsed: ${relPath}`);
+          const archiveFiles = await listSessionArchiveFiles(cfg.archiveRoot, sessionId);
+          if (archiveFiles.length === 0) throw new Error(`no archive files found for session: ${sessionId}`);
+
+          const state = await readState(cfg.statePath);
+          const fileState = state.files?.[relPath] || {};
+          const linesPerChunk = Number(fileState.maxLinesPerChunk || cfg.maxLinesPerChunk || DEFAULT_MAX_LINES_PER_CHUNK);
+
+          let updated = 0;
+          await withRunLock(cfg.statePath, api.logger, async () => {
+            for (const archivePath of archiveFiles) {
+              const partIndex = parsePartIndexFromPath(archivePath);
+              const start = partIndex * linesPerChunk;
+              const end = start + linesPerChunk;
+              const partRecords = records.slice(start, end);
+              if (partRecords.length === 0) continue;
+              const summaryBlock = buildNarrativeSummary(partRecords, cfg.timezone, sessionId, partIndex, tone);
+              const oldMd = await fsp.readFile(archivePath, "utf-8");
+              const newMd = replaceSummaryBlock(oldMd, summaryBlock);
+              if (newMd !== oldMd) {
+                await fsp.writeFile(archivePath, newMd, "utf-8");
+                updated += 1;
+              }
+            }
+          });
+
+          console.log(JSON.stringify({
+            sessionId,
+            relPath,
+            tone,
+            filesTotal: archiveFiles.length,
+            filesUpdated: updated,
+            archiveRoot: cfg.archiveRoot,
           }, null, 2));
         });
     });

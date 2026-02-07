@@ -59,6 +59,12 @@ openclaw soul-mirror tag <session-id> --lines 12-15
 openclaw soul-mirror tag <session-id> --lines 2,8,19-23 --tags "favorite,important_fact"
 ```
 
+重写档案头总结（按 session 全部分片）：
+```bash
+openclaw soul-mirror summarize <session-id>
+openclaw soul-mirror summarize <session-id> --tone warm
+```
+
 ## 插件自带编排脚本
 脚本位置：`plugin/soul-mirror-scribe/scripts/sync.sh`
 
@@ -151,6 +157,7 @@ cp ~/clawd/plugin/soul-mirror-scribe/session_tag_rules.example.json ~/clawd/memo
 - 摘要馆每个增量块会先输出结构化摘要：`[HIGHLIGHT] [DECISION] [TODO] [RISK] [CORRECTION]`
 - 然后再输出完整逐行记录（仍保留 `[TAGS] [IMP]`）
 - 档案库继续保留完整记录 + `<details>` raw json，作为排障层
+- 档案库支持 `SUMMARY_START/END` 可替换块，`summarize` 命令会只替换这个块
 
 ## 建议的 qmd 接入
 1. qmd 默认只索引 `~/clawd/memory/sessions`
