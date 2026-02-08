@@ -796,6 +796,89 @@ function extractJsonFromStdout(stdout) {
   return null;
 }
 
+function parseSessionIdFromText(text) {
+  const m = String(text || "").match(/^session_id:\s*([0-9a-f-]{36})\s*$/m);
+  return m ? m[1] : null;
+}
+
+function parseSessionIdFromUri(uri) {
+  const m = String(uri || "").match(/([0-9a-f-]{36})/);
+  return m ? m[1] : null;
+}
+
+function mergeImportance(a, b) {
+  const ai = IMPORTANCE_LEVELS.indexOf(a || "low");
+  const bi = IMPORTANCE_LEVELS.indexOf(b || "low");
+  return IMPORTANCE_LEVELS[Math.max(ai, bi, 0)] || "low";
+}
+
+function parseTagsImportanceFromText(text) {
+  const content = String(text || "");
+  const re = /\[TAGS:([^\]]+)\]\s*\[IMP:([^\]]+)\]/g;
+  const tags = new Set();
+  let imp = "low";
+  for (let m = re.exec(content); m; m = re.exec(content)) {
+    const tagList = String(m[1] || "none").split(",").map((x) => x.trim()).filter(Boolean);
+    for (const tag of tagList) if (tag !== "none") tags.add(tag);
+    imp = mergeImportance(imp, String(m[2] || "low").trim().toLowerCase());
+  }
+  return {
+    tags: tags.size > 0 ? [...tags] : ["none"],
+    importance: imp,
+  };
+}
+
+function resolveLocalPathForUri(cfg, fileUri) {
+  const parsed = parseQmdUri(fileUri);
+  if (!parsed) return null;
+  if (parsed.collection === cfg.qmdCollection) return path.join(cfg.summaryRoot, parsed.relPath);
+  if (parsed.collection === cfg.wisdomCollection) return path.join(cfg.thoughtArchiveRoot, parsed.relPath);
+  return null;
+}
+
+async function enrichSearchItem(cfg, item, cache) {
+  const fileUri = String(item?.file || "");
+  const localPath = resolveLocalPathForUri(cfg, fileUri);
+  const cached = localPath ? cache.get(localPath) : null;
+  if (cached) return { ...item, ...cached };
+
+  let text = "";
+  if (localPath && fs.existsSync(localPath)) {
+    try {
+      text = await fsp.readFile(localPath, "utf-8");
+    } catch {}
+  }
+  const parsed = parseTagsImportanceFromText(text);
+  const meta = {
+    session_id: parseSessionIdFromText(text) || parseSessionIdFromUri(fileUri),
+    tags: parsed.tags,
+    importance: parsed.importance,
+  };
+  if (localPath) cache.set(localPath, meta);
+  return { ...item, ...meta };
+}
+
+async function enrichSearchList(cfg, list) {
+  const cache = new Map();
+  const out = [];
+  for (const item of list || []) out.push(await enrichSearchItem(cfg, item, cache));
+  return out;
+}
+
+function getSessionHintFromEnv() {
+  const candidates = [
+    process.env.OPENCLAW_SESSION_ID,
+    process.env.CLAWDBOT_SESSION_ID,
+    process.env.OPENCLAW_SESSION_KEY,
+    process.env.CLAWDBOT_SESSION_KEY,
+  ].filter(Boolean);
+  for (const raw of candidates) {
+    const m = String(raw).match(/([0-9a-f-]{36})/);
+    if (m) return m[1];
+  }
+  return null;
+}
+
 async function generateSummaryViaOpenClawAgent(params) {
   const {
     sessionId,
@@ -1605,6 +1688,7 @@ export default {
         .command("search <query>")
         .description("Search memory-sessions and optionally expand related memory")
         .option("-n, --top-n <n>", "Primary results count", "6")
+        .option("--global", "Search across all sessions")
         .option("--with-related", "Include related memory expansion")
         .option("--with-wisdom", "Include memory-synthesis collection (active only)")
         .option("--wisdom-n <n>", "Wisdom results count", "4")
@@ -1636,6 +1720,9 @@ export default {
           const seen = new Set(primaryList.map((x) => x?.file).filter(Boolean));
           const related = [];
           const wisdom = [];
+          const sessionHint = getSessionHintFromEnv();
+          const shouldFilterBySession = !opts.global && !!sessionHint;
+          const inScope = (item) => !shouldFilterBySession || String(item?.file || "").includes(sessionHint);
 
           if (opts.withRelated) {
             // 1) semantic expansion
@@ -1650,6 +1737,7 @@ export default {
             ]).catch(() => []);
             const vecList = Array.isArray(vec) ? vec : [];
             for (const item of vecList) {
+              if (!inScope(item)) continue;
               if (!item?.file || seen.has(item.file)) continue;
               seen.add(item.file);
               related.push({ ...item, reason: "semantic-neighbor" });
@@ -1659,6 +1747,7 @@ export default {
             // 2) same-session adjacent parts
             if (related.length < relatedN) {
               for (const item of primaryList) {
+                if (!inScope(item)) continue;
                 const parsed = parseQmdUri(item?.file);
                 if (!parsed || parsed.collection !== cfg.qmdCollection) continue;
                 for (const d of [-1, 1]) {
@@ -1696,6 +1785,7 @@ export default {
             ]).catch(() => []);
             const wisdomList = Array.isArray(wisdomRaw) ? wisdomRaw : [];
             for (const item of wisdomList) {
+              if (!inScope(item)) continue;
               if (!item?.file || seen.has(item.file)) continue;
               const parsed = parseQmdUri(item.file);
               if (!parsed || parsed.collection !== cfg.wisdomCollection) continue;
@@ -1708,12 +1798,18 @@ export default {
             }
           }
 
+          const primaryScoped = primaryList.filter(inScope);
+          const primaryEnriched = await enrichSearchList(cfg, primaryScoped);
+          const relatedEnriched = await enrichSearchList(cfg, related);
+          const wisdomEnriched = await enrichSearchList(cfg, wisdom);
+
           const payload = {
             query,
+            scope: opts.global ? "global" : "default",
             collection: cfg.qmdCollection,
-            primary: primaryList,
-            related,
-            wisdom,
+            primary: primaryEnriched,
+            related: relatedEnriched,
+            wisdom: wisdomEnriched,
           };
 
           if (opts.json) {
@@ -1723,24 +1819,29 @@ export default {
 
           console.log(`Query: ${query}`);
           console.log(`Collection: ${cfg.qmdCollection}`);
+          console.log(`Scope: ${opts.global ? "global" : "default"}`);
           console.log("");
           console.log("Primary:");
-          if (primaryList.length === 0) {
+          if (primaryEnriched.length === 0) {
             console.log("- (no results)");
           } else {
-            for (const item of primaryList) {
-              console.log(`- ${item.file} | score=${item.score ?? "n/a"}`);
+            for (const item of primaryEnriched) {
+              const tags = Array.isArray(item.tags) && item.tags.length ? item.tags.join(",") : "none";
+              const imp = item.importance || "low";
+              console.log(`- [session:${item.session_id || "n/a"}] [TAGS:${tags}] [IMP:${imp}] ${item.file} | score=${item.score ?? "n/a"}`);
               if (item.snippet) console.log(`  ${String(item.snippet).replace(/\s+/g, " ").slice(0, 220)}`);
             }
           }
           if (opts.withRelated) {
             console.log("");
             console.log("Related:");
-            if (related.length === 0) {
+            if (relatedEnriched.length === 0) {
               console.log("- (no related results)");
             } else {
-              for (const item of related) {
-                console.log(`- ${item.file} | reason=${item.reason || "n/a"} | score=${item.score ?? "n/a"}`);
+              for (const item of relatedEnriched) {
+                const tags = Array.isArray(item.tags) && item.tags.length ? item.tags.join(",") : "none";
+                const imp = item.importance || "low";
+                console.log(`- [session:${item.session_id || "n/a"}] [TAGS:${tags}] [IMP:${imp}] ${item.file} | reason=${item.reason || "n/a"} | score=${item.score ?? "n/a"}`);
                 if (item.snippet) console.log(`  ${String(item.snippet).replace(/\s+/g, " ").slice(0, 220)}`);
               }
             }
@@ -1748,11 +1849,13 @@ export default {
           if (opts.withWisdom) {
             console.log("");
             console.log("Wisdom:");
-            if (wisdom.length === 0) {
+            if (wisdomEnriched.length === 0) {
               console.log("- (no wisdom results)");
             } else {
-              for (const item of wisdom) {
-                console.log(`- ${item.file} | reason=${item.reason || "n/a"} | score=${item.score ?? "n/a"}`);
+              for (const item of wisdomEnriched) {
+                const tags = Array.isArray(item.tags) && item.tags.length ? item.tags.join(",") : "none";
+                const imp = item.importance || "low";
+                console.log(`- [session:${item.session_id || "n/a"}] [TAGS:${tags}] [IMP:${imp}] ${item.file} | reason=${item.reason || "n/a"} | score=${item.score ?? "n/a"}`);
                 if (item.snippet) console.log(`  ${String(item.snippet).replace(/\s+/g, " ").slice(0, 220)}`);
               }
             }

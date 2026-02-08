@@ -70,6 +70,7 @@ openclaw soul-mirror summarize <session-id> --fallback-local
 相关记忆搜索（两跳）：
 ```bash
 openclaw soul-mirror search "吃饭"
+openclaw soul-mirror search "吃饭" --global
 openclaw soul-mirror search "吃饭" --with-related
 openclaw soul-mirror search "吃饭" --with-related --json
 openclaw soul-mirror search "吃饭" --with-wisdom --json
@@ -189,6 +190,8 @@ qmd status
 
 ## 标签与重要度
 - 每条摘要行会输出：`[TAGS:tag1,tag2] [IMP:high|medium|low]`
+- `search` 输出也会统一展示：`[session:<id>] [TAGS:...] [IMP:...]`
+- `search --global` 会跨 session 检索并保持同样的标签格式
 - 时间会按配置时区输出（默认 `Asia/Shanghai`）
 - 规则来自：`memory/state/session_tag_rules.json`
 - 你可以直接修改关键词与标签，下一次 `scan` 会自动生效
