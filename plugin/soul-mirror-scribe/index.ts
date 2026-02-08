@@ -17,6 +17,7 @@ const DEFAULT_TIMEZONE = "Asia/Shanghai";
 const DEFAULT_SUMMARY_AGENT = "shadow";
 const DEFAULT_QMD_BIN = "qmd";
 const DEFAULT_QMD_COLLECTION = "memory-sessions";
+const DEFAULT_WISDOM_COLLECTION = "memory-synthesis";
 const DEFAULT_THOUGHT_ARCHIVE_ROOT = "~/clawd/memory/thought-archive";
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_MAX_TEXT_LEN = 420;
@@ -649,6 +650,20 @@ function buildNeighborRelPath(relPath, delta) {
   return relPath.replace(/-p\d+\.md$/, `-p${String(next).padStart(4, "0")}.md`);
 }
 
+async function readFrontMatterStatus(mdPath) {
+  try {
+    const text = await fsp.readFile(mdPath, "utf-8");
+    if (!text.startsWith("---\n")) return null;
+    const end = text.indexOf("\n---\n", 4);
+    if (end < 0) return null;
+    const fm = text.slice(4, end);
+    const m = fm.match(/^status:\s*([a-zA-Z0-9_-]+)\s*$/m);
+    return m ? m[1].toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseDurationDays(input) {
   const m = String(input || "").trim().match(/^(\d+)\s*d$/i);
   if (!m) return null;
@@ -1252,6 +1267,7 @@ function createResolvedConfig(pluginConfig) {
     timezone: typeof cfg.timezone === "string" && cfg.timezone.trim() ? cfg.timezone.trim() : DEFAULT_TIMEZONE,
     qmdBin: typeof cfg.qmdBin === "string" && cfg.qmdBin.trim() ? cfg.qmdBin.trim() : DEFAULT_QMD_BIN,
     qmdCollection: typeof cfg.qmdCollection === "string" && cfg.qmdCollection.trim() ? cfg.qmdCollection.trim() : DEFAULT_QMD_COLLECTION,
+    wisdomCollection: typeof cfg.wisdomCollection === "string" && cfg.wisdomCollection.trim() ? cfg.wisdomCollection.trim() : DEFAULT_WISDOM_COLLECTION,
     thoughtArchiveRoot: resolveUserPath(cfg.thoughtArchiveRoot || DEFAULT_THOUGHT_ARCHIVE_ROOT),
     pollMs: parseNumber(cfg.pollMs, DEFAULT_POLL_MS),
     maxTextLen: parseNumber(cfg.maxTextLen, DEFAULT_MAX_TEXT_LEN),
@@ -1584,6 +1600,9 @@ export default {
         .description("Search memory-sessions and optionally expand related memory")
         .option("-n, --top-n <n>", "Primary results count", "6")
         .option("--with-related", "Include related memory expansion")
+        .option("--with-wisdom", "Include memory-synthesis collection (active only)")
+        .option("--wisdom-n <n>", "Wisdom results count", "4")
+        .option("--wisdom-collection <name>", "qmd wisdom collection name (default memory-synthesis)")
         .option("--related-n <n>", "Related results count", "8")
         .option("--qmd-bin <bin>", "qmd binary path")
         .option("--collection <name>", "qmd collection name (default memory-sessions)")
@@ -1592,7 +1611,9 @@ export default {
           const cfg = createResolvedConfig(api.pluginConfig);
           if (opts.qmdBin) cfg.qmdBin = opts.qmdBin;
           if (opts.collection) cfg.qmdCollection = opts.collection;
+          if (opts.wisdomCollection) cfg.wisdomCollection = opts.wisdomCollection;
           const topN = Math.max(1, Number(opts.topN || 6));
+          const wisdomN = Math.max(1, Number(opts.wisdomN || 4));
           const relatedN = Math.max(1, Number(opts.relatedN || 8));
 
           const primary = await runQmdJson(cfg.qmdBin, [
@@ -1608,6 +1629,7 @@ export default {
           const primaryList = Array.isArray(primary) ? primary : [];
           const seen = new Set(primaryList.map((x) => x?.file).filter(Boolean));
           const related = [];
+          const wisdom = [];
 
           if (opts.withRelated) {
             // 1) semantic expansion
@@ -1656,11 +1678,36 @@ export default {
             }
           }
 
+          if (opts.withWisdom) {
+            const wisdomRaw = await runQmdJson(cfg.qmdBin, [
+              "search",
+              String(query),
+              "--json",
+              "-n",
+              String(wisdomN * 2),
+              "-c",
+              cfg.wisdomCollection,
+            ]).catch(() => []);
+            const wisdomList = Array.isArray(wisdomRaw) ? wisdomRaw : [];
+            for (const item of wisdomList) {
+              if (!item?.file || seen.has(item.file)) continue;
+              const parsed = parseQmdUri(item.file);
+              if (!parsed || parsed.collection !== cfg.wisdomCollection) continue;
+              const mdPath = path.join(cfg.thoughtArchiveRoot, parsed.relPath);
+              const status = await readFrontMatterStatus(mdPath);
+              if (status !== "active") continue;
+              seen.add(item.file);
+              wisdom.push({ ...item, reason: "wisdom-active" });
+              if (wisdom.length >= wisdomN) break;
+            }
+          }
+
           const payload = {
             query,
             collection: cfg.qmdCollection,
             primary: primaryList,
             related,
+            wisdom,
           };
 
           if (opts.json) {
@@ -1687,6 +1734,18 @@ export default {
               console.log("- (no related results)");
             } else {
               for (const item of related) {
+                console.log(`- ${item.file} | reason=${item.reason || "n/a"} | score=${item.score ?? "n/a"}`);
+                if (item.snippet) console.log(`  ${String(item.snippet).replace(/\s+/g, " ").slice(0, 220)}`);
+              }
+            }
+          }
+          if (opts.withWisdom) {
+            console.log("");
+            console.log("Wisdom:");
+            if (wisdom.length === 0) {
+              console.log("- (no wisdom results)");
+            } else {
+              for (const item of wisdom) {
                 console.log(`- ${item.file} | reason=${item.reason || "n/a"} | score=${item.score ?? "n/a"}`);
                 if (item.snippet) console.log(`  ${String(item.snippet).replace(/\s+/g, " ").slice(0, 220)}`);
               }

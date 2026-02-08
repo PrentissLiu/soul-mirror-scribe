@@ -15,6 +15,7 @@
       "timezone": { "type": "string" },
       "qmdBin": { "type": "string" },
       "qmdCollection": { "type": "string" },
+      "wisdomCollection": { "type": "string" },
       "thoughtArchiveRoot": { "type": "string" },
       "pollMs": { "type": "number" },
       "maxTextLen": { "type": "number" },

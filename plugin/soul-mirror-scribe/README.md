@@ -72,6 +72,7 @@ openclaw soul-mirror summarize <session-id> --fallback-local
 openclaw soul-mirror search "吃饭"
 openclaw soul-mirror search "吃饭" --with-related
 openclaw soul-mirror search "吃饭" --with-related --json
+openclaw soul-mirror search "吃饭" --with-wisdom --json
 ```
 
 跨 session 主题联想归档：
@@ -84,6 +85,26 @@ openclaw soul-mirror sync-thought "吃饭" --session 84328f93-04d5-4dc8-8360-51a
 
 产物路径：
 - `~/clawd/memory/thought-archive/<Topic_Name>/<Topic_Name>_YYYYMMDD-HHmm.md`
+
+## 合成馆 Collection（memory-synthesis）
+默认不会把 thought-archive 加入日常搜索。仅在 `--with-wisdom` 时查询该馆，并自动过滤 `status: active`。
+
+首次配置（或重装后）：
+```bash
+# 先删除同名旧集合（没有会报错，可忽略）
+qmd collection remove memory-synthesis
+
+# 新建合成馆集合
+qmd collection add ~/clawd/memory/thought-archive --name memory-synthesis --mask "**/*.md"
+
+# 更新索引
+qmd update
+```
+
+查看集合：
+```bash
+qmd collection list
+```
 
 ## 插件自带编排脚本
 脚本位置：`plugin/soul-mirror-scribe/scripts/sync.sh`
@@ -159,6 +180,7 @@ qmd status
 - `--overrides-path <path>`：手工标签覆盖文件
 - `--qmd-bin <bin>`：qmd 可执行文件（默认 `qmd`）
 - `--collection <name>`：qmd 集合名（默认 `memory-sessions`）
+- `--wisdom-collection <name>`：合成馆集合名（默认 `memory-synthesis`）
 - `--archive-root <path>`：`sync-thought` 产物目录（默认 `~/clawd/memory/thought-archive`）
 - `--max-files <n>`：每次最多处理 n 个文件
 - `--max-text-len <n>`：单条摘要最大长度
