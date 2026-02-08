@@ -12,6 +12,7 @@
       "statePath": { "type": "string" },
       "rulesPath": { "type": "string" },
       "overridesPath": { "type": "string" },
+      "tagReasonLedgerPath": { "type": "string" },
       "timezone": { "type": "string" },
       "qmdBin": { "type": "string" },
       "qmdCollection": { "type": "string" },

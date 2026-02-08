@@ -14,6 +14,7 @@
 - State：`~/.openclaw/memory/soul-mirror-scribe.state.json`
 - Tag Rules：`~/clawd/memory/state/session_tag_rules.json`
 - Tag Overrides：`~/clawd/memory/state/session_tag_overrides.json`
+- Tag Reason Ledger：`~/clawd/memory/state/tag_reason_ledger.jsonl`
 - Timezone：`Asia/Shanghai`（可配置）
 
 ## 启用
@@ -57,6 +58,9 @@ openclaw soul-mirror watch --poll-ms 5000
 ```bash
 openclaw soul-mirror tag <session-id> --lines 12-15
 openclaw soul-mirror tag <session-id> --lines 2,8,19-23 --tags "favorite,important_fact"
+openclaw soul-mirror tag <session-id> --lines 90-95 --tags "correction,shadow_ops" --reason "指挥官当时已入睡" --fact "NO_PROXY 补丁由姐姐与影子完成"
+openclaw soul-mirror correct <session-id> --lines 90-95 --note "指挥官当时已入睡，由姐姐与影子独立完成 NO_PROXY 补丁。"
+openclaw soul-mirror repair
 ```
 
 重写档案头总结（按 session 全部分片）：
@@ -179,6 +183,7 @@ qmd status
 - `--state-path <path>`：增量状态文件
 - `--rules-path <path>`：标签规则 JSON 文件
 - `--overrides-path <path>`：手工标签覆盖文件
+- `--ledger-path <path>`：标签原因台账（默认 `~/clawd/memory/state/tag_reason_ledger.jsonl`）
 - `--qmd-bin <bin>`：qmd 可执行文件（默认 `qmd`）
 - `--collection <name>`：qmd 集合名（默认 `memory-sessions`）
 - `--wisdom-collection <name>`：合成馆集合名（默认 `memory-synthesis`）

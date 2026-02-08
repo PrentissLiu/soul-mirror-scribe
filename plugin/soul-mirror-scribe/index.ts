@@ -13,6 +13,7 @@ const DEFAULT_ARCHIVE_ROOT = "~/clawd/memory/sessions-archive";
 const DEFAULT_STATE_PATH = "~/.openclaw/memory/soul-mirror-scribe.state.json";
 const DEFAULT_RULES_PATH = "~/clawd/memory/state/session_tag_rules.json";
 const DEFAULT_OVERRIDES_PATH = "~/clawd/memory/state/session_tag_overrides.json";
+const DEFAULT_TAG_REASON_LEDGER_PATH = "~/clawd/memory/state/tag_reason_ledger.jsonl";
 const DEFAULT_TIMEZONE = "Asia/Shanghai";
 const DEFAULT_SUMMARY_AGENT = "shadow";
 const DEFAULT_QMD_BIN = "qmd";
@@ -419,8 +420,9 @@ function summaryLine(rec, timezone) {
   const body = rec.content || "(empty)";
   const tags = rec._tagInfo?.tags?.length ? rec._tagInfo.tags.join(",") : "none";
   const imp = rec._tagInfo?.importanceRaw || "low";
-  if (rec.toolName) return `- [TAGS:${tags}] [IMP:${imp}] [${ts}] ${role}/${rec.toolName}: ${body}`;
-  return `- [TAGS:${tags}] [IMP:${imp}] [${ts}] ${role}: ${body}`;
+  const reason = rec._tagInfo?.manualReasons?.[0] ? ` [WHY:${String(rec._tagInfo.manualReasons[0]).slice(0, 60)}]` : "";
+  if (rec.toolName) return `- [TAGS:${tags}] [IMP:${imp}]${reason} [${ts}] ${role}/${rec.toolName}: ${body}`;
+  return `- [TAGS:${tags}] [IMP:${imp}]${reason} [${ts}] ${role}: ${body}`;
 }
 
 function archiveBlock(rec, timezone) {
@@ -836,11 +838,15 @@ function resolveLocalPathForUri(cfg, fileUri) {
   return null;
 }
 
-async function enrichSearchItem(cfg, item, cache) {
+async function enrichSearchItem(cfg, item, cache, reasonsBySession) {
   const fileUri = String(item?.file || "");
   const localPath = resolveLocalPathForUri(cfg, fileUri);
   const cached = localPath ? cache.get(localPath) : null;
-  if (cached) return { ...item, ...cached };
+  if (cached) {
+    const sid = cached.session_id || parseSessionIdFromUri(fileUri);
+    const reasons = sid ? (reasonsBySession.get(sid) || []) : [];
+    return { ...item, ...cached, reasons };
+  }
 
   let text = "";
   if (localPath && fs.existsSync(localPath)) {
@@ -854,14 +860,15 @@ async function enrichSearchItem(cfg, item, cache) {
     tags: parsed.tags,
     importance: parsed.importance,
   };
+  const reasons = meta.session_id ? (reasonsBySession.get(meta.session_id) || []) : [];
   if (localPath) cache.set(localPath, meta);
-  return { ...item, ...meta };
+  return { ...item, ...meta, reasons };
 }
 
-async function enrichSearchList(cfg, list) {
+async function enrichSearchList(cfg, list, reasonsBySession) {
   const cache = new Map();
   const out = [];
-  for (const item of list || []) out.push(await enrichSearchItem(cfg, item, cache));
+  for (const item of list || []) out.push(await enrichSearchItem(cfg, item, cache, reasonsBySession));
   return out;
 }
 
@@ -877,6 +884,20 @@ function getSessionHintFromEnv() {
     if (m) return m[1];
   }
   return null;
+}
+
+function previewReasons(reasons, limit = 2) {
+  const list = Array.isArray(reasons) ? reasons : [];
+  if (list.length === 0) return "";
+  const head = list.slice(0, limit).map((x) => {
+    const why = String(x?.reason || "").trim();
+    const fact = String(x?.fact || "").trim();
+    if (why && fact) return `${why} | fact=${fact}`;
+    return why || fact || "";
+  }).filter(Boolean);
+  if (head.length === 0) return "";
+  const more = list.length > head.length ? ` (+${list.length - head.length} more)` : "";
+  return `${head.join(" ; ")}${more}`;
 }
 
 async function generateSummaryViaOpenClawAgent(params) {
@@ -991,6 +1012,114 @@ async function writeOverrides(overridesPath, payload) {
   const tmpPath = `${overridesPath}.tmp-${process.pid}-${Date.now()}`;
   await fsp.writeFile(tmpPath, JSON.stringify(payload, null, 2), "utf-8");
   await fsp.rename(tmpPath, overridesPath);
+}
+
+async function readTagReasonLedger(ledgerPath) {
+  try {
+    const text = await fsp.readFile(ledgerPath, "utf-8");
+    const lines = text.split(/\r?\n/).filter((x) => x.trim().length > 0);
+    const events = [];
+    for (const line of lines) {
+      const obj = safeJsonParse(line);
+      if (!obj || typeof obj !== "object") continue;
+      if (!obj.session_id || !obj.line_spec) continue;
+      events.push(obj);
+    }
+    return events;
+  } catch {
+    return [];
+  }
+}
+
+async function appendTagReasonLedger(ledgerPath, event) {
+  await ensureDirForFile(ledgerPath);
+  await fsp.appendFile(ledgerPath, `${JSON.stringify(event)}\n`, "utf-8");
+}
+
+function buildReasonIndexBySession(events) {
+  const bySession = new Map();
+  const seenEvent = new Set();
+  for (const ev of events || []) {
+    const sid = String(ev.session_id || "");
+    if (!sid) continue;
+    const id = String(ev.event_id || "");
+    if (id && seenEvent.has(id)) continue;
+    if (id) seenEvent.add(id);
+    const bucket = bySession.get(sid) || [];
+    bucket.push({
+      event_id: ev.event_id || null,
+      timestamp: ev.timestamp || null,
+      line_spec: ev.line_spec || null,
+      tags: Array.isArray(ev.tags) ? ev.tags : [],
+      reason: ev.reason || "",
+      fact: ev.fact || "",
+      source: ev.source || "tag",
+      status: ev.status || "active",
+    });
+    bySession.set(sid, bucket);
+  }
+  for (const [sid, rows] of bySession.entries()) {
+    rows.sort((a, b) => String(b.timestamp || "").localeCompare(String(a.timestamp || "")));
+    bySession.set(sid, rows.filter((x) => x.status !== "retracted"));
+  }
+  return bySession;
+}
+
+function mergeTagReasonEntry(entry, incoming) {
+  const prev = entry && typeof entry === "object" ? entry : {};
+  const mergedTags = new Set([...(prev.tags || []), ...(incoming.tags || [])]);
+  const reasons = Array.isArray(prev.reasons) ? [...prev.reasons] : [];
+  if (incoming.reason || incoming.fact) {
+    const already = reasons.some((x) => x?.event_id && x.event_id === incoming.event_id);
+    if (!already) {
+      reasons.push({
+        event_id: incoming.event_id || null,
+        timestamp: incoming.timestamp || nowIso(),
+        source: incoming.source || "tag",
+        reason: incoming.reason || "",
+        fact: incoming.fact || "",
+        tags: [...new Set(incoming.tags || [])],
+      });
+    }
+  }
+  return {
+    ...prev,
+    tags: [...mergedTags],
+    note: incoming.reason || prev.note || undefined,
+    fact: incoming.fact || prev.fact || undefined,
+    reasons,
+    source: incoming.source || prev.source || "tag",
+    eventId: incoming.event_id || prev.eventId || undefined,
+    updatedAt: incoming.timestamp || nowIso(),
+  };
+}
+
+function applyTagReasonEventToOverrides(overrides, sessionId, records, event) {
+  const wanted = parseLineSpec(event.line_spec);
+  const entries = overrides.sessions[sessionId].entries || {};
+  let applied = 0;
+  const misses = [];
+  for (const lineNo of [...wanted].sort((a, b) => a - b)) {
+    const rec = records[lineNo - 1];
+    if (!rec) {
+      misses.push(lineNo);
+      continue;
+    }
+    const next = mergeTagReasonEntry(entries[rec._fingerprint], {
+      tags: event.tags || [],
+      reason: event.reason || "",
+      fact: event.fact || "",
+      event_id: event.event_id || null,
+      source: event.source || "tag",
+      timestamp: event.timestamp || nowIso(),
+    });
+    next.lineNo = lineNo;
+    next.preview = (rec.content || "").slice(0, 200);
+    entries[rec._fingerprint] = next;
+    applied += 1;
+  }
+  overrides.sessions[sessionId].entries = entries;
+  return { applied, misses };
 }
 
 async function withRunLock(statePath, logger, fn) {
@@ -1155,6 +1284,11 @@ async function rebuildOneFile(opts) {
       rec._tagInfo.tags = [...tags];
       rec._tagInfo.score = Math.max(3, Number(rec._tagInfo.score || 0) + 2);
       rec._tagInfo.importanceRaw = importanceByScore(rec._tagInfo.score);
+      if (Array.isArray(manual.reasons) && manual.reasons.length) {
+        rec._tagInfo.manualReasons = manual.reasons
+          .map((x) => (x?.reason ? String(x.reason).trim() : ""))
+          .filter(Boolean);
+      }
     }
     normalized.push(rec);
   }
@@ -1261,6 +1395,36 @@ async function rebuildOneFile(opts) {
   };
 }
 
+async function rebuildSessionById(opts) {
+  const {
+    sessionId,
+    cfg,
+    overrides,
+    logger,
+  } = opts;
+  const relPath = `${sessionId}.jsonl`;
+  const state = await readState(cfg.statePath);
+  const tagRules = await loadTagRules(cfg.rulesPath, logger);
+  await withRunLock(cfg.statePath, logger, async () => {
+    await rebuildOneFile({
+      sessionsDir: cfg.sessionsDir,
+      relPath,
+      summaryRoot: cfg.summaryRoot,
+      archiveRoot: cfg.archiveRoot,
+      state,
+      maxTextLen: cfg.maxTextLen,
+      maxLinesPerChunk: cfg.maxLinesPerChunk,
+      timezone: cfg.timezone,
+      tagRules,
+      overrides,
+      full: true,
+      logger,
+    });
+    await writeState(cfg.statePath, state);
+  });
+  return { relPath };
+}
+
 async function runScan(opts) {
   const {
     sessionsDir,
@@ -1353,6 +1517,7 @@ function createResolvedConfig(pluginConfig) {
     statePath: resolveUserPath(cfg.statePath || DEFAULT_STATE_PATH),
     rulesPath: resolveUserPath(cfg.rulesPath || DEFAULT_RULES_PATH),
     overridesPath: resolveUserPath(cfg.overridesPath || DEFAULT_OVERRIDES_PATH),
+    tagReasonLedgerPath: resolveUserPath(cfg.tagReasonLedgerPath || DEFAULT_TAG_REASON_LEDGER_PATH),
     timezone: typeof cfg.timezone === "string" && cfg.timezone.trim() ? cfg.timezone.trim() : DEFAULT_TIMEZONE,
     qmdBin: typeof cfg.qmdBin === "string" && cfg.qmdBin.trim() ? cfg.qmdBin.trim() : DEFAULT_QMD_BIN,
     qmdCollection: typeof cfg.qmdCollection === "string" && cfg.qmdCollection.trim() ? cfg.qmdCollection.trim() : DEFAULT_QMD_COLLECTION,
@@ -1381,14 +1546,17 @@ export default {
         .option("--state-path <path>", "State file path")
         .option("--rules-path <path>", "Tag rules path")
         .option("--overrides-path <path>", "Manual tag override path")
+        .option("--ledger-path <path>", "Tag reason ledger path")
         .action(async (opts) => {
           const cfg = createResolvedConfig(api.pluginConfig);
           if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
           if (opts.rulesPath) cfg.rulesPath = resolveUserPath(opts.rulesPath);
           if (opts.overridesPath) cfg.overridesPath = resolveUserPath(opts.overridesPath);
+          if (opts.ledgerPath) cfg.tagReasonLedgerPath = resolveUserPath(opts.ledgerPath);
           const state = await readState(cfg.statePath);
           const rules = await loadTagRules(cfg.rulesPath, api.logger);
           const overrides = await readOverrides(cfg.overridesPath);
+          const ledger = await readTagReasonLedger(cfg.tagReasonLedgerPath);
           const files = Object.keys(state.files || {});
           console.log(JSON.stringify({
             sessionsDir: cfg.sessionsDir,
@@ -1401,6 +1569,8 @@ export default {
             rulesVersion: rules.version,
             rulesCount: rules.rules.length,
             overrideSessions: Object.keys(overrides.sessions || {}).length,
+            ledgerPath: cfg.tagReasonLedgerPath,
+            ledgerEvents: ledger.length,
             trackedFiles: files.length,
             updatedAt: state.updatedAt || null,
           }, null, 2));
@@ -1515,13 +1685,16 @@ export default {
         .description("Apply manual tags by record lines and rebuild that session")
         .requiredOption("--lines <spec>", "Line spec, e.g. 12-15 or 1,3,8-10")
         .option("--tags <csv>", "Tags to apply, comma-separated", "manual_pick,important_fact")
-        .option("--note <text>", "Optional note")
+        .option("--note <text>", "Optional note (same as --reason)")
+        .option("--reason <text>", "Reason for tagging, stored in ledger")
+        .option("--fact <text>", "Optional corrected fact")
         .option("--sessions-dir <path>", "Sessions directory")
         .option("--summary-root <path>", "Summary output root")
         .option("--archive-root <path>", "Archive output root")
         .option("--state-path <path>", "State file path")
         .option("--rules-path <path>", "Tag rules path")
         .option("--overrides-path <path>", "Manual tag override path")
+        .option("--ledger-path <path>", "Tag reason ledger path")
         .option("--max-text-len <n>", "Maximum summary text length per line")
         .option("--max-lines-per-chunk <n>", "Maximum records per output markdown file")
         .action(async (sessionId, opts) => {
@@ -1532,6 +1705,7 @@ export default {
           if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
           if (opts.rulesPath) cfg.rulesPath = resolveUserPath(opts.rulesPath);
           if (opts.overridesPath) cfg.overridesPath = resolveUserPath(opts.overridesPath);
+          if (opts.ledgerPath) cfg.tagReasonLedgerPath = resolveUserPath(opts.ledgerPath);
           if (opts.maxTextLen) cfg.maxTextLen = parseNumber(opts.maxTextLen, cfg.maxTextLen);
           if (opts.maxLinesPerChunk) cfg.maxLinesPerChunk = parseNumber(opts.maxLinesPerChunk, cfg.maxLinesPerChunk);
 
@@ -1540,7 +1714,10 @@ export default {
           const wantedLines = parseLineSpec(opts.lines);
           if (wantedLines.size === 0) throw new Error(`invalid --lines: ${opts.lines}`);
           const tags = parseTags(opts.tags);
-          const note = typeof opts.note === "string" ? opts.note.trim() : "";
+          const reason = typeof opts.reason === "string" && opts.reason.trim()
+            ? opts.reason.trim()
+            : (typeof opts.note === "string" ? opts.note.trim() : "");
+          const fact = typeof opts.fact === "string" ? opts.fact.trim() : "";
 
           const records = await readAllSessionRecords(absPath);
           if (records.length === 0) throw new Error(`no records parsed: ${relPath}`);
@@ -1550,55 +1727,180 @@ export default {
           overrides.updatedAt = nowIso();
           overrides.sessions = overrides.sessions || {};
           overrides.sessions[sessionId] = overrides.sessions[sessionId] || { entries: {} };
-          const entries = overrides.sessions[sessionId].entries || {};
-
-          let applied = 0;
-          const misses = [];
-          for (const lineNo of [...wantedLines].sort((a, b) => a - b)) {
-            const rec = records[lineNo - 1];
-            if (!rec) {
-              misses.push(lineNo);
-              continue;
-            }
-            entries[rec._fingerprint] = {
-              tags,
-              note: note || undefined,
-              lineNo,
-              updatedAt: nowIso(),
-              preview: (rec.content || "").slice(0, 200),
-            };
-            applied += 1;
-          }
-          overrides.sessions[sessionId].entries = entries;
+          const event = {
+            event_id: hashParts([sessionId, opts.lines, tags.join(","), reason, fact, nowIso(), Math.random()]),
+            timestamp: nowIso(),
+            session_id: sessionId,
+            line_spec: String(opts.lines),
+            tags,
+            reason: reason || "",
+            fact: fact || "",
+            source: "tag",
+            status: "active",
+          };
+          const applyRes = applyTagReasonEventToOverrides(overrides, sessionId, records, event);
           await writeOverrides(cfg.overridesPath, overrides);
+          await appendTagReasonLedger(cfg.tagReasonLedgerPath, event);
 
-          const state = await readState(cfg.statePath);
-          const tagRules = await loadTagRules(cfg.rulesPath, api.logger);
-          await withRunLock(cfg.statePath, api.logger, async () => {
-            await rebuildOneFile({
-              sessionsDir: cfg.sessionsDir,
-              relPath,
-              summaryRoot: cfg.summaryRoot,
-              archiveRoot: cfg.archiveRoot,
-              state,
-              maxTextLen: cfg.maxTextLen,
-              maxLinesPerChunk: cfg.maxLinesPerChunk,
-              timezone: cfg.timezone,
-              tagRules,
-              overrides,
-              full: true,
-              logger: api.logger,
-            });
-            await writeState(cfg.statePath, state);
-          });
+          await rebuildSessionById({ sessionId, cfg, overrides, logger: api.logger });
 
           console.log(JSON.stringify({
             sessionId,
             relPath,
-            applied,
-            misses,
+            applied: applyRes.applied,
+            misses: applyRes.misses,
             tags,
+            reason: reason || null,
+            fact: fact || null,
+            ledgerPath: cfg.tagReasonLedgerPath,
             overridesPath: cfg.overridesPath,
+          }, null, 2));
+        });
+
+      cmd
+        .command("correct <sessionId>")
+        .description("Semantic correction wrapper: apply correction tags + ledger + rebuild")
+        .requiredOption("--lines <spec>", "Line spec, e.g. 90 or 90-95")
+        .requiredOption("--note <text>", "Correction reason/note")
+        .option("--tags <csv>", "Extra tags, comma-separated", "")
+        .option("--fact <text>", "Optional corrected fact")
+        .option("--sessions-dir <path>", "Sessions directory")
+        .option("--summary-root <path>", "Summary output root")
+        .option("--archive-root <path>", "Archive output root")
+        .option("--state-path <path>", "State file path")
+        .option("--rules-path <path>", "Tag rules path")
+        .option("--overrides-path <path>", "Manual tag override path")
+        .option("--ledger-path <path>", "Tag reason ledger path")
+        .option("--max-text-len <n>", "Maximum summary text length per line")
+        .option("--max-lines-per-chunk <n>", "Maximum records per output markdown file")
+        .action(async (sessionId, opts) => {
+          const cfg = createResolvedConfig(api.pluginConfig);
+          if (opts.sessionsDir) cfg.sessionsDir = resolveUserPath(opts.sessionsDir);
+          if (opts.summaryRoot) cfg.summaryRoot = resolveUserPath(opts.summaryRoot);
+          if (opts.archiveRoot) cfg.archiveRoot = resolveUserPath(opts.archiveRoot);
+          if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
+          if (opts.rulesPath) cfg.rulesPath = resolveUserPath(opts.rulesPath);
+          if (opts.overridesPath) cfg.overridesPath = resolveUserPath(opts.overridesPath);
+          if (opts.ledgerPath) cfg.tagReasonLedgerPath = resolveUserPath(opts.ledgerPath);
+          if (opts.maxTextLen) cfg.maxTextLen = parseNumber(opts.maxTextLen, cfg.maxTextLen);
+          if (opts.maxLinesPerChunk) cfg.maxLinesPerChunk = parseNumber(opts.maxLinesPerChunk, cfg.maxLinesPerChunk);
+
+          const relPath = `${sessionId}.jsonl`;
+          const absPath = path.join(cfg.sessionsDir, relPath);
+          const wantedLines = parseLineSpec(opts.lines);
+          if (wantedLines.size === 0) throw new Error(`invalid --lines: ${opts.lines}`);
+          const extraTags = parseTags(opts.tags, []);
+          const tags = [...new Set(["correction", "important_fact", ...extraTags])];
+          const reason = String(opts.note || "").trim();
+          const fact = typeof opts.fact === "string" ? opts.fact.trim() : "";
+          if (!reason) throw new Error("--note is required");
+
+          const records = await readAllSessionRecords(absPath);
+          if (records.length === 0) throw new Error(`no records parsed: ${relPath}`);
+
+          const overrides = await readOverrides(cfg.overridesPath);
+          overrides.version = 1;
+          overrides.updatedAt = nowIso();
+          overrides.sessions = overrides.sessions || {};
+          overrides.sessions[sessionId] = overrides.sessions[sessionId] || { entries: {} };
+
+          const event = {
+            event_id: hashParts([sessionId, opts.lines, tags.join(","), reason, fact, nowIso(), Math.random()]),
+            timestamp: nowIso(),
+            session_id: sessionId,
+            line_spec: String(opts.lines),
+            tags,
+            reason,
+            fact: fact || "",
+            source: "correct",
+            status: "active",
+          };
+          const applyRes = applyTagReasonEventToOverrides(overrides, sessionId, records, event);
+          await writeOverrides(cfg.overridesPath, overrides);
+          await appendTagReasonLedger(cfg.tagReasonLedgerPath, event);
+          await rebuildSessionById({ sessionId, cfg, overrides, logger: api.logger });
+
+          console.log(JSON.stringify({
+            sessionId,
+            relPath,
+            applied: applyRes.applied,
+            misses: applyRes.misses,
+            tags,
+            reason,
+            fact: fact || null,
+            ledgerPath: cfg.tagReasonLedgerPath,
+            overridesPath: cfg.overridesPath,
+          }, null, 2));
+        });
+
+      cmd
+        .command("repair")
+        .description("Replay tag reason ledger into overrides and rebuild impacted sessions")
+        .option("--ledger-path <path>", "Tag reason ledger path")
+        .option("--overrides-path <path>", "Manual tag override path")
+        .option("--sessions-dir <path>", "Sessions directory")
+        .option("--summary-root <path>", "Summary output root")
+        .option("--archive-root <path>", "Archive output root")
+        .option("--state-path <path>", "State file path")
+        .option("--rules-path <path>", "Tag rules path")
+        .option("--max-text-len <n>", "Maximum summary text length per line")
+        .option("--max-lines-per-chunk <n>", "Maximum records per output markdown file")
+        .action(async (opts) => {
+          const cfg = createResolvedConfig(api.pluginConfig);
+          if (opts.sessionsDir) cfg.sessionsDir = resolveUserPath(opts.sessionsDir);
+          if (opts.summaryRoot) cfg.summaryRoot = resolveUserPath(opts.summaryRoot);
+          if (opts.archiveRoot) cfg.archiveRoot = resolveUserPath(opts.archiveRoot);
+          if (opts.statePath) cfg.statePath = resolveUserPath(opts.statePath);
+          if (opts.rulesPath) cfg.rulesPath = resolveUserPath(opts.rulesPath);
+          if (opts.overridesPath) cfg.overridesPath = resolveUserPath(opts.overridesPath);
+          if (opts.ledgerPath) cfg.tagReasonLedgerPath = resolveUserPath(opts.ledgerPath);
+          if (opts.maxTextLen) cfg.maxTextLen = parseNumber(opts.maxTextLen, cfg.maxTextLen);
+          if (opts.maxLinesPerChunk) cfg.maxLinesPerChunk = parseNumber(opts.maxLinesPerChunk, cfg.maxLinesPerChunk);
+
+          const events = await readTagReasonLedger(cfg.tagReasonLedgerPath);
+          const overrides = await readOverrides(cfg.overridesPath);
+          overrides.version = 1;
+          overrides.updatedAt = nowIso();
+          overrides.sessions = overrides.sessions || {};
+
+          const bySession = new Map();
+          for (const ev of events) {
+            const sid = String(ev.session_id || "");
+            if (!sid) continue;
+            const arr = bySession.get(sid) || [];
+            arr.push(ev);
+            bySession.set(sid, arr);
+          }
+
+          const missing = [];
+          let applied = 0;
+          const rebuilt = [];
+          for (const [sessionId, rows] of bySession.entries()) {
+            const relPath = `${sessionId}.jsonl`;
+            const absPath = path.join(cfg.sessionsDir, relPath);
+            if (!fs.existsSync(absPath)) {
+              missing.push(sessionId);
+              continue;
+            }
+            const records = await readAllSessionRecords(absPath);
+            overrides.sessions[sessionId] = overrides.sessions[sessionId] || { entries: {} };
+            for (const ev of rows) {
+              const one = applyTagReasonEventToOverrides(overrides, sessionId, records, ev);
+              applied += one.applied;
+            }
+            await rebuildSessionById({ sessionId, cfg, overrides, logger: api.logger });
+            rebuilt.push(sessionId);
+          }
+          await writeOverrides(cfg.overridesPath, overrides);
+
+          console.log(JSON.stringify({
+            ledgerPath: cfg.tagReasonLedgerPath,
+            overridesPath: cfg.overridesPath,
+            events: events.length,
+            sessions: bySession.size,
+            applied,
+            rebuilt,
+            missingSessions: missing,
           }, null, 2));
         });
 
@@ -1696,12 +1998,14 @@ export default {
         .option("--related-n <n>", "Related results count", "8")
         .option("--qmd-bin <bin>", "qmd binary path")
         .option("--collection <name>", "qmd collection name (default memory-sessions)")
+        .option("--ledger-path <path>", "Tag reason ledger path")
         .option("--json", "Output JSON")
         .action(async (query, opts) => {
           const cfg = createResolvedConfig(api.pluginConfig);
           if (opts.qmdBin) cfg.qmdBin = opts.qmdBin;
           if (opts.collection) cfg.qmdCollection = opts.collection;
           if (opts.wisdomCollection) cfg.wisdomCollection = opts.wisdomCollection;
+          if (opts.ledgerPath) cfg.tagReasonLedgerPath = resolveUserPath(opts.ledgerPath);
           const topN = Math.max(1, Number(opts.topN || 6));
           const wisdomN = Math.max(1, Number(opts.wisdomN || 4));
           const relatedN = Math.max(1, Number(opts.relatedN || 8));
@@ -1723,6 +2027,8 @@ export default {
           const sessionHint = getSessionHintFromEnv();
           const shouldFilterBySession = !opts.global && !!sessionHint;
           const inScope = (item) => !shouldFilterBySession || String(item?.file || "").includes(sessionHint);
+          const reasonEvents = await readTagReasonLedger(cfg.tagReasonLedgerPath);
+          const reasonsBySession = buildReasonIndexBySession(reasonEvents);
 
           if (opts.withRelated) {
             // 1) semantic expansion
@@ -1799,9 +2105,9 @@ export default {
           }
 
           const primaryScoped = primaryList.filter(inScope);
-          const primaryEnriched = await enrichSearchList(cfg, primaryScoped);
-          const relatedEnriched = await enrichSearchList(cfg, related);
-          const wisdomEnriched = await enrichSearchList(cfg, wisdom);
+          const primaryEnriched = await enrichSearchList(cfg, primaryScoped, reasonsBySession);
+          const relatedEnriched = await enrichSearchList(cfg, related, reasonsBySession);
+          const wisdomEnriched = await enrichSearchList(cfg, wisdom, reasonsBySession);
 
           const payload = {
             query,
@@ -1830,6 +2136,8 @@ export default {
               const imp = item.importance || "low";
               console.log(`- [session:${item.session_id || "n/a"}] [TAGS:${tags}] [IMP:${imp}] ${item.file} | score=${item.score ?? "n/a"}`);
               if (item.snippet) console.log(`  ${String(item.snippet).replace(/\s+/g, " ").slice(0, 220)}`);
+              const why = previewReasons(item.reasons);
+              if (why) console.log(`  reasons: ${why}`);
             }
           }
           if (opts.withRelated) {
@@ -1843,6 +2151,8 @@ export default {
                 const imp = item.importance || "low";
                 console.log(`- [session:${item.session_id || "n/a"}] [TAGS:${tags}] [IMP:${imp}] ${item.file} | reason=${item.reason || "n/a"} | score=${item.score ?? "n/a"}`);
                 if (item.snippet) console.log(`  ${String(item.snippet).replace(/\s+/g, " ").slice(0, 220)}`);
+                const why = previewReasons(item.reasons);
+                if (why) console.log(`  reasons: ${why}`);
               }
             }
           }
@@ -1857,6 +2167,8 @@ export default {
                 const imp = item.importance || "low";
                 console.log(`- [session:${item.session_id || "n/a"}] [TAGS:${tags}] [IMP:${imp}] ${item.file} | reason=${item.reason || "n/a"} | score=${item.score ?? "n/a"}`);
                 if (item.snippet) console.log(`  ${String(item.snippet).replace(/\s+/g, " ").slice(0, 220)}`);
+                const why = previewReasons(item.reasons);
+                if (why) console.log(`  reasons: ${why}`);
               }
             }
           }
