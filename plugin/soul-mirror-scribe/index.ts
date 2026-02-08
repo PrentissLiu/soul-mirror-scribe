@@ -778,11 +778,17 @@ function buildLlmSource(partRecords, timezone) {
 function extractJsonFromStdout(stdout) {
   const text = String(stdout || "").trim();
   if (!text) return null;
+  if (/^no results found\.?$/i.test(text)) return [];
   try {
     return JSON.parse(text);
   } catch {}
-  for (let i = text.lastIndexOf("{"); i >= 0; i = text.lastIndexOf("{", i - 1)) {
-    const maybe = text.slice(i);
+  // qmd may print hints/progress before JSON; parse from the last JSON opener.
+  const starts = [];
+  for (let i = text.lastIndexOf("{"); i >= 0; i = text.lastIndexOf("{", i - 1)) starts.push(i);
+  for (let i = text.lastIndexOf("["); i >= 0; i = text.lastIndexOf("[", i - 1)) starts.push(i);
+  starts.sort((a, b) => b - a);
+  for (const i of starts) {
+    const maybe = text.slice(i).trim();
     try {
       return JSON.parse(maybe);
     } catch {}
