@@ -17,6 +17,7 @@ const DEFAULT_TIMEZONE = "Asia/Shanghai";
 const DEFAULT_SUMMARY_AGENT = "shadow";
 const DEFAULT_QMD_BIN = "qmd";
 const DEFAULT_QMD_COLLECTION = "memory-sessions";
+const DEFAULT_THOUGHT_ARCHIVE_ROOT = "~/clawd/memory/thought-archive";
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_MAX_TEXT_LEN = 420;
 const DEFAULT_MAX_LINES_PER_CHUNK = 80;
@@ -618,6 +619,12 @@ function parseQmdUri(uri) {
   return { collection: m[1], relPath: m[2] };
 }
 
+function parseCollectionAndRel(fileUri) {
+  const parsed = parseQmdUri(fileUri);
+  if (!parsed) return { collection: null, relPath: null };
+  return { collection: parsed.collection, relPath: parsed.relPath };
+}
+
 async function runQmdJson(qmdBin, args) {
   const run = promisify(execFile);
   const { stdout } = await run(qmdBin, args, {
@@ -640,6 +647,99 @@ function buildNeighborRelPath(relPath, delta) {
   const next = idx + delta;
   if (next < 0) return null;
   return relPath.replace(/-p\d+\.md$/, `-p${String(next).padStart(4, "0")}.md`);
+}
+
+function parseDurationDays(input) {
+  const m = String(input || "").trim().match(/^(\d+)\s*d$/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n;
+}
+
+function normalizeTopic(topic) {
+  return String(topic || "")
+    .trim()
+    .replace(/\s+/g, "-")
+    .replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff]/g, "_")
+    .slice(0, 80) || "untitled";
+}
+
+function localStamp(value, timezone) {
+  const text = formatLocalDateTime(value, timezone); // YYYY-MM-DD HH:mm:ss
+  return `${text.slice(0, 4)}${text.slice(5, 7)}${text.slice(8, 10)}-${text.slice(11, 13)}${text.slice(14, 16)}`;
+}
+
+function extractDateHints(snippet) {
+  const out = [];
+  const text = String(snippet || "");
+  const iso = text.match(/\d{4}-\d{2}-\d{2}/g) || [];
+  for (const d of iso) out.push(d);
+  return out;
+}
+
+function parseLocalYmd(ymd) {
+  const m = String(ymd || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  return { y: Number(m[1]), m: Number(m[2]), d: Number(m[3]) };
+}
+
+function compareYmd(a, b) {
+  if (a.y !== b.y) return a.y - b.y;
+  if (a.m !== b.m) return a.m - b.m;
+  return a.d - b.d;
+}
+
+function uniqueByFile(list) {
+  const seen = new Set();
+  const out = [];
+  for (const item of list || []) {
+    const key = item?.file || "";
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+function thoughtFrontMatter(meta) {
+  return [
+    "---",
+    `topic: ${meta.topic}`,
+    `generated_at: ${meta.generatedAt}`,
+    `status: ${meta.status}`,
+    `expires_after: ${meta.expiresAfter}`,
+    `data_horizon: ${meta.dataHorizon}`,
+    `sessions_involved: ${meta.sessionsInvolved}`,
+    `evidence_count: ${meta.evidenceCount}`,
+    `generator: soul-mirror sync-thought`,
+    "---",
+    "",
+  ].join("\n");
+}
+
+function buildThoughtMarkdown(meta, primary, related) {
+  const block = (title, items) => {
+    if (!items.length) return `## ${title}\n\n- 无\n`;
+    const lines = [];
+    for (const item of items) {
+      lines.push(`- ${item.file} | score=${item.score ?? "n/a"}${item.reason ? ` | reason=${item.reason}` : ""}`);
+      if (item.snippet) lines.push(`  ${String(item.snippet).replace(/\s+/g, " ").slice(0, 240)}`);
+    }
+    return `## ${title}\n\n${lines.join("\n")}\n`;
+  };
+  return [
+    thoughtFrontMatter(meta),
+    `# 主题联想归档：${meta.topic}`,
+    "",
+    "## 综合结论",
+    "",
+    `- 本次围绕「${meta.topic}」完成跨 session 联想，主命中 ${primary.length} 条，相关扩展 ${related.length} 条。`,
+    "- 建议优先阅读“主命中”中的高分结果，再查看“相关扩展”补全上下文。",
+    "",
+    block("主命中（Primary）", primary),
+    block("相关联想（Related）", related),
+  ].join("\n");
 }
 
 function toneHint(tone) {
@@ -1152,6 +1252,7 @@ function createResolvedConfig(pluginConfig) {
     timezone: typeof cfg.timezone === "string" && cfg.timezone.trim() ? cfg.timezone.trim() : DEFAULT_TIMEZONE,
     qmdBin: typeof cfg.qmdBin === "string" && cfg.qmdBin.trim() ? cfg.qmdBin.trim() : DEFAULT_QMD_BIN,
     qmdCollection: typeof cfg.qmdCollection === "string" && cfg.qmdCollection.trim() ? cfg.qmdCollection.trim() : DEFAULT_QMD_COLLECTION,
+    thoughtArchiveRoot: resolveUserPath(cfg.thoughtArchiveRoot || DEFAULT_THOUGHT_ARCHIVE_ROOT),
     pollMs: parseNumber(cfg.pollMs, DEFAULT_POLL_MS),
     maxTextLen: parseNumber(cfg.maxTextLen, DEFAULT_MAX_TEXT_LEN),
     maxLinesPerChunk: parseNumber(cfg.maxLinesPerChunk, DEFAULT_MAX_LINES_PER_CHUNK),
@@ -1591,6 +1692,139 @@ export default {
               }
             }
           }
+        });
+
+      cmd
+        .command("sync-thought <topic>")
+        .description("Build cross-session thought archive from primary + related memory")
+        .option("--global", "Search across all sessions (default true)")
+        .option("--session <id>", "Limit to one session id")
+        .option("--top-n <n>", "Primary results count", "8")
+        .option("--related-n <n>", "Related results count", "12")
+        .option("--expires-after <dur>", "Expiration duration, e.g. 7d/30d", "7d")
+        .option("--refresh", "Refresh latest active archive of this topic")
+        .option("--qmd-bin <bin>", "qmd binary path")
+        .option("--collection <name>", "qmd collection name (default memory-sessions)")
+        .option("--archive-root <path>", "Thought archive root")
+        .option("--json", "Output JSON")
+        .action(async (topic, opts) => {
+          const cfg = createResolvedConfig(api.pluginConfig);
+          if (opts.qmdBin) cfg.qmdBin = opts.qmdBin;
+          if (opts.collection) cfg.qmdCollection = opts.collection;
+          if (opts.archiveRoot) cfg.thoughtArchiveRoot = resolveUserPath(opts.archiveRoot);
+          const topN = Math.max(1, Number(opts.topN || 8));
+          const relatedN = Math.max(1, Number(opts.relatedN || 12));
+          const expiresAfter = String(opts.expiresAfter || "7d");
+          const expDays = parseDurationDays(expiresAfter);
+          if (!expDays) throw new Error(`invalid --expires-after: ${expiresAfter}`);
+
+          const primaryRaw = await runQmdJson(cfg.qmdBin, [
+            "search",
+            String(topic),
+            "--json",
+            "-n",
+            String(topN),
+            "-c",
+            cfg.qmdCollection,
+          ]);
+          let primary = Array.isArray(primaryRaw) ? primaryRaw : [];
+          if (opts.session) {
+            const sid = String(opts.session).trim();
+            primary = primary.filter((x) => String(x?.file || "").includes(sid));
+          }
+
+          const vecRaw = await runQmdJson(cfg.qmdBin, [
+            "vsearch",
+            String(topic),
+            "--json",
+            "-n",
+            String(relatedN * 2),
+            "-c",
+            cfg.qmdCollection,
+          ]).catch(() => []);
+          let related = Array.isArray(vecRaw) ? vecRaw : [];
+          if (opts.session) {
+            const sid = String(opts.session).trim();
+            related = related.filter((x) => String(x?.file || "").includes(sid));
+          }
+
+          const seen = new Set(primary.map((x) => x?.file).filter(Boolean));
+          const relatedOut = [];
+          for (const item of related) {
+            if (!item?.file || seen.has(item.file)) continue;
+            seen.add(item.file);
+            relatedOut.push({ ...item, reason: "semantic-neighbor" });
+            if (relatedOut.length >= relatedN) break;
+          }
+          related = relatedOut;
+
+          const horizonDates = [];
+          const sessions = new Set();
+          for (const item of [...primary, ...related]) {
+            const { relPath } = parseCollectionAndRel(item.file);
+            if (relPath) {
+              const sid = relPath.match(/([0-9a-f-]{36})/)?.[1];
+              if (sid) sessions.add(sid);
+            }
+            for (const d of extractDateHints(item.snippet)) horizonDates.push(d);
+          }
+          let dataHorizon = "unknown";
+          const parsedDates = horizonDates.map(parseLocalYmd).filter(Boolean);
+          if (parsedDates.length) {
+            parsedDates.sort(compareYmd);
+            const a = parsedDates[0];
+            const b = parsedDates[parsedDates.length - 1];
+            const fmt = (x) => `${x.y}-${String(x.m).padStart(2, "0")}-${String(x.d).padStart(2, "0")}`;
+            dataHorizon = `${fmt(a)} to ${fmt(b)}`;
+          }
+
+          const now = nowIso();
+          const topicSlug = normalizeTopic(topic);
+          const topicDir = path.join(cfg.thoughtArchiveRoot, topicSlug);
+          await fsp.mkdir(topicDir, { recursive: true });
+          let targetPath = "";
+          if (opts.refresh) {
+            const all = await walkFiles(topicDir);
+            const candidates = all
+              .filter((p) => path.basename(p).startsWith(`${topicSlug}_`) && p.endsWith(".md"))
+              .sort();
+            if (candidates.length) {
+              targetPath = candidates[candidates.length - 1];
+            }
+          }
+          if (!targetPath) {
+            targetPath = path.join(topicDir, `${topicSlug}_${localStamp(now, cfg.timezone)}.md`);
+          }
+
+          const meta = {
+            topic: String(topic),
+            generatedAt: formatLocalDateTime(now, cfg.timezone),
+            status: "active",
+            expiresAfter,
+            dataHorizon,
+            sessionsInvolved: sessions.size,
+            evidenceCount: primary.length + related.length,
+          };
+
+          const markdown = buildThoughtMarkdown(meta, uniqueByFile(primary), uniqueByFile(related));
+          await fsp.writeFile(targetPath, markdown, "utf-8");
+
+          const result = {
+            topic: String(topic),
+            archivePath: targetPath,
+            refresh: Boolean(opts.refresh),
+            collection: cfg.qmdCollection,
+            primaryCount: primary.length,
+            relatedCount: related.length,
+            sessionsInvolved: sessions.size,
+            dataHorizon,
+            expiresAfter,
+          };
+          if (opts.json) {
+            console.log(JSON.stringify(result, null, 2));
+            return;
+          }
+          console.log(JSON.stringify(result, null, 2));
         });
     });
   },

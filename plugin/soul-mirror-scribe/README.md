@@ -74,6 +74,17 @@ openclaw soul-mirror search "吃饭" --with-related
 openclaw soul-mirror search "吃饭" --with-related --json
 ```
 
+跨 session 主题联想归档：
+```bash
+openclaw soul-mirror sync-thought "吃饭"
+openclaw soul-mirror sync-thought "吃饭" --expires-after 30d
+openclaw soul-mirror sync-thought "吃饭" --refresh
+openclaw soul-mirror sync-thought "吃饭" --session 84328f93-04d5-4dc8-8360-51ae2a6bd13c
+```
+
+产物路径：
+- `~/clawd/memory/thought-archive/<Topic_Name>/<Topic_Name>_YYYYMMDD-HHmm.md`
+
 ## 插件自带编排脚本
 脚本位置：`plugin/soul-mirror-scribe/scripts/sync.sh`
 
@@ -148,6 +159,7 @@ qmd status
 - `--overrides-path <path>`：手工标签覆盖文件
 - `--qmd-bin <bin>`：qmd 可执行文件（默认 `qmd`）
 - `--collection <name>`：qmd 集合名（默认 `memory-sessions`）
+- `--archive-root <path>`：`sync-thought` 产物目录（默认 `~/clawd/memory/thought-archive`）
 - `--max-files <n>`：每次最多处理 n 个文件
 - `--max-text-len <n>`：单条摘要最大长度
 - `--max-lines-per-chunk <n>`：单个输出 md 最多记录数（默认 80，建议 60~120）

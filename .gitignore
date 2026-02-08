@@ -46,3 +46,6 @@ memory/sessions
 memory/sessions-archive
 memory/sessions-archive.bak-20260207-232507
 memory/sessions.bak-20260207-232507
+memory/state/session_tag_rules.json
+memory/state/session_tag_overrides.json
+memory/thought-archive
