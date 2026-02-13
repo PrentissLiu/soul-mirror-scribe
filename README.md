@@ -160,6 +160,13 @@ qmd update
 ./scripts/sync.sh all
 ```
 
+## Smoke test
+```bash
+./tests/smoke.sh
+# or
+./tests/smoke.sh ~/.openclaw/agents/main/sessions /tmp/soul-mirror-scribe-smoke
+```
+
 Cron:
 ```bash
 ./scripts/sync.sh install-cron
@@ -202,6 +209,11 @@ openclaw plugins enable soul-mirror-scribe
 qmd collection add ~/clawd/memory/sessions --name memory-sessions --mask "**/*.md"
 qmd update
 qmd embed
+```
+
+## 冒烟测试
+```bash
+./tests/smoke.sh
 ```
 
 ---
