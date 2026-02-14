@@ -23,7 +23,27 @@ Soul Mirror Scribe converts OpenClaw session `jsonl` into structured Markdown, t
 
 ## Prerequisites
 - OpenClaw installed and running.
-- **QMD configured** (required). You must already have a working QMD setup.
+- **QMD backend enabled (required)**:
+  - Official docs: <https://docs.openclaw.ai/concepts/memory#qmd-backend-experimental>
+
+### QMD setup (follow the official docs)
+Two key points:
+1) **Switch OpenClaw’s memory backend to QMD** (`memory.backend = "qmd"`).
+2) **On first run, QMD will auto-download the required GGUF models from Hugging Face** (no separate Ollama daemon needed).
+
+Make sure:
+- You installed the QMD CLI and the `qmd` binary is on the Gateway’s `PATH`.
+  - Example from the docs: `bun install -g https://github.com/tobi/qmd` (or download a release)
+- Your SQLite build allows extensions (macOS: `brew install sqlite`).
+- Your network can reach Hugging Face on the first `qmd update` / `qmd embed`.
+
+### What the auto-downloaded models look like (example)
+On my machine, QMD automatically pulled these three model files:
+- `hf_ggml-org_embeddinggemma-300M-Q8_0.gguf`
+- `hf_ggml-org_qwen3-reranker-0.6b-q8_0.gguf`
+- `hf_tobil_qmd-query-expansion-1.7B-q4_k_m.gguf`
+
+> You do **not** need to download these manually. They will appear under QMD’s XDG cache. OpenClaw runs QMD in an isolated XDG home under `~/.openclaw/agents/<agentId>/qmd/` (see the official docs).
 
 Verified QMD paths (example):
 - `models/qmd-cache/qmd/models`
